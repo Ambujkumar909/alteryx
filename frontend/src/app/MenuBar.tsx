@@ -1,0 +1,222 @@
+import { useEffect, useRef, useState } from 'react';
+import { useReactFlow } from '@xyflow/react';
+import { Icon } from '../shared/ui/Icon';
+import { useStore } from '../shared/store';
+import { useTheme } from '../shared/theme';
+import { parseFile } from '../shared/uploads';
+import { exportTable, downloadText } from '../shared/download';
+import { previewTable } from '../shared/engine';
+import type { Workflow } from '../shared/types';
+
+interface MenuItem {
+  label?: string;
+  icon?: string;
+  action?: () => void;
+  shortcut?: string;
+  danger?: boolean;
+  disabled?: boolean;
+  separator?: boolean;
+}
+
+export function MenuBar() {
+  const [open, setOpen] = useState<string | null>(null);
+  const ref = useRef<HTMLDivElement>(null);
+  const dataRef = useRef<HTMLInputElement>(null);
+  const wfRef = useRef<HTMLInputElement>(null);
+
+  const store = useStore;
+  const newWorkflow = useStore((x) => x.newWorkflow);
+  const loadWorkflow = useStore((x) => x.loadWorkflow);
+  const duplicateNode = useStore((x) => x.duplicateNode);
+  const addNode = useStore((x) => x.addNode);
+  const updateConfig = useStore((x) => x.updateConfig);
+  const removeNode = useStore((x) => x.removeNode);
+  const registerUpload = useStore((x) => x.registerUpload);
+  const run = useStore((x) => x.run);
+  const runToNode = useStore((x) => x.runToNode);
+  const clearRun = useStore((x) => x.clearRun);
+  const toggleConfig = useStore((x) => x.toggleConfig);
+  const toggleBottom = useStore((x) => x.toggleBottom);
+  const setPalette = useStore((x) => x.setPalette);
+  const toggleTheme = useTheme((x) => x.toggle);
+  const { fitView, zoomIn, zoomOut, setViewport, setNodes } = useReactFlow();
+
+  useEffect(() => {
+    if (!open) return;
+    const onDoc = (e: MouseEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(null);
+    };
+    const onEsc = (e: KeyboardEvent) => e.key === 'Escape' && setOpen(null);
+    document.addEventListener('mousedown', onDoc);
+    document.addEventListener('keydown', onEsc);
+    return () => {
+      document.removeEventListener('mousedown', onDoc);
+      document.removeEventListener('keydown', onEsc);
+    };
+  }, [open]);
+
+  /* ----- file handlers ----- */
+  const importData = () => dataRef.current?.click();
+  const onDataFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const table = await parseFile(file);
+      if (!table.schema.length) return;
+      const id = registerUpload(file.name, table);
+      const nodeId = addNode('velocity.input', 200, 220);
+      updateConfig(nodeId, { source: id });
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const openWorkflow = () => wfRef.current?.click();
+  const onWorkflowFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const wf = JSON.parse(await file.text()) as Workflow;
+      if (Array.isArray(wf.nodes)) loadWorkflow(wf);
+    } catch {
+      /* ignore */
+    }
+  };
+  const saveWorkflow = () => {
+    const wf = store.getState().workflow;
+    downloadText(`${(wf.name || 'workflow').replace(/\s+/g, '-').toLowerCase()}.json`, JSON.stringify(wf, null, 2), 'application/json');
+  };
+
+  const exportResults = (fmt: 'csv' | 'json') => {
+    const st = store.getState();
+    const target =
+      st.preview ??
+      (() => {
+        const ids = Object.keys(st.outputs);
+        const last = ids[ids.length - 1];
+        if (!last) return null;
+        const anchor = Object.keys(st.outputs[last] ?? {})[0];
+        return anchor ? { nodeId: last, anchor } : null;
+      })();
+    if (!target) return;
+    const tb = previewTable(st.workflow, target.nodeId, target.anchor);
+    if (tb.schema.length) exportTable(tb, 'velocity-export', fmt);
+  };
+
+  const selectedId = () => store.getState().selectedNodeId;
+  const deleteSelected = () => {
+    const id = selectedId();
+    if (id) removeNode(id);
+  };
+  const duplicateSelected = () => {
+    const id = selectedId();
+    if (id) duplicateNode(id);
+  };
+  const setAllSelected = (sel: boolean) => setNodes((nds) => nds.map((n) => ({ ...n, selected: sel })));
+  const resetZoom = () => setViewport({ x: 40, y: 20, zoom: 0.9 }, { duration: 300 });
+  const runSelected = () => {
+    const id = selectedId();
+    if (id) void runToNode(id);
+    else void run();
+  };
+
+  const MENUS: Record<string, MenuItem[]> = {
+    File: [
+      { label: 'New workflow', icon: 'FilePlus2', action: newWorkflow, shortcut: '⌘N' },
+      { label: 'Open workflow…', icon: 'FolderOpen', action: openWorkflow, shortcut: '⌘O' },
+      { label: 'Save workflow', icon: 'Save', action: saveWorkflow, shortcut: '⌘S' },
+      { separator: true },
+      { label: 'Add Input Data', icon: 'Database', action: () => addNode('velocity.input', 220, 220) },
+      { label: 'Import data (CSV / JSON)…', icon: 'Upload', action: importData },
+      { separator: true },
+      { label: 'Export results as CSV', icon: 'Download', action: () => exportResults('csv') },
+      { label: 'Export results as JSON', icon: 'FileJson', action: () => exportResults('json') },
+    ],
+    Edit: [
+      { label: 'Duplicate node', icon: 'Copy', action: duplicateSelected, shortcut: '⌘D' },
+      { label: 'Delete selected', icon: 'Trash2', action: deleteSelected, shortcut: 'Del' },
+      { separator: true },
+      { label: 'Select all', icon: 'BoxSelect', action: () => setAllSelected(true), shortcut: '⌘A' },
+      { label: 'Deselect all', icon: 'Square', action: () => setAllSelected(false) },
+      { separator: true },
+      { label: 'Clear canvas', icon: 'Eraser', action: newWorkflow, danger: true },
+    ],
+    View: [
+      { label: 'Toggle theme', icon: 'SunMoon', action: toggleTheme },
+      { label: 'Toggle config panel', icon: 'PanelRight', action: toggleConfig },
+      { label: 'Toggle results panel', icon: 'PanelBottom', action: toggleBottom },
+      { separator: true },
+      { label: 'Zoom in', icon: 'ZoomIn', action: () => zoomIn({ duration: 200 }), shortcut: '⌘+' },
+      { label: 'Zoom out', icon: 'ZoomOut', action: () => zoomOut({ duration: 200 }), shortcut: '⌘-' },
+      { label: 'Reset zoom', icon: 'Search', action: resetZoom },
+      { label: 'Fit to screen', icon: 'Maximize', action: () => fitView({ padding: 0.3, duration: 300 }) },
+    ],
+    Insert: [
+      { label: 'Search all tools…', icon: 'Search', action: () => setPalette(true), shortcut: '⌘K' },
+      { separator: true },
+      { label: 'Input Data', icon: 'Database', action: () => addNode('velocity.input', 220, 220) },
+      { label: 'Filter', icon: 'Filter', action: () => addNode('velocity.filter', 300, 260) },
+      { label: 'Select', icon: 'ListChecks', action: () => addNode('velocity.select', 300, 300) },
+      { label: 'Formula', icon: 'FunctionSquare', action: () => addNode('velocity.formula', 380, 220) },
+      { label: 'Summarize', icon: 'Sigma', action: () => addNode('velocity.summarize', 460, 260) },
+      { label: 'Join', icon: 'GitMerge', action: () => addNode('velocity.join', 460, 320) },
+      { label: 'Browse', icon: 'Eye', action: () => addNode('velocity.browse', 540, 220) },
+      { separator: true },
+      { label: 'Comment', icon: 'MessageSquare', action: () => addNode('velocity.comment', 320, 380) },
+    ],
+    Run: [
+      { label: 'Run workflow', icon: 'Play', action: () => void run(), shortcut: '⌘↵' },
+      { label: 'Run to selected node', icon: 'PlayCircle', action: runSelected },
+      { separator: true },
+      { label: 'Reset run state', icon: 'RotateCcw', action: clearRun },
+    ],
+    Help: [
+      { label: 'Command palette', icon: 'Command', action: () => setPalette(true), shortcut: '⌘K' },
+      { label: 'Keyboard: ⌘K search · ⌘↵ run · Del delete', icon: 'Keyboard', disabled: true },
+      { label: 'Velocity · D’Decor Data Platform', icon: 'Info', disabled: true },
+    ],
+  };
+
+  return (
+    <nav className="v-menu" ref={ref}>
+      <input ref={dataRef} type="file" accept=".csv,.tsv,.txt,.tab,.psv,.json,.ndjson,.xlsx,.xls,.xlsb,.xlsm,.ods" style={{ display: 'none' }} onChange={onDataFile} />
+      <input ref={wfRef} type="file" accept=".json" style={{ display: 'none' }} onChange={onWorkflowFile} />
+      {Object.keys(MENUS).map((name) => (
+        <div className="v-menu-wrap" key={name}>
+          <button
+            className={`v-menu-item ${open === name ? 'active' : ''}`}
+            onClick={() => setOpen((o) => (o === name ? null : name))}
+            onMouseEnter={() => open && setOpen(name)}
+          >
+            {name}
+          </button>
+          {open === name && (
+            <div className="v-menu-drop">
+              {MENUS[name]!.map((it, i) =>
+                it.separator ? (
+                  <div className="v-menu-sep" key={i} />
+                ) : (
+                  <button
+                    key={i}
+                    className={`v-menu-drop-item ${it.danger ? 'danger' : ''}`}
+                    disabled={it.disabled}
+                    onClick={() => {
+                      it.action?.();
+                      setOpen(null);
+                    }}
+                  >
+                    {it.icon && <Icon name={it.icon} size={14} />}
+                    <span>{it.label}</span>
+                    {it.shortcut && <kbd>{it.shortcut}</kbd>}
+                  </button>
+                ),
+              )}
+            </div>
+          )}
+        </div>
+      ))}
+    </nav>
+  );
+}

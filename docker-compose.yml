@@ -1,0 +1,47 @@
+# Velocity — modular monolith. Core = the DuckDB engine API.
+# Optional profiles: `minio` (S3 object store), `postgres` (metadata).
+services:
+  api:
+    build: ./backend
+    ports:
+      - "8000:8000"
+    volumes:
+      - velocity_data:/data
+    environment:
+      - VELOCITY_DATA=/data
+      - VELOCITY_IN_DOCKER=1
+    # lets the container reach services on the host machine (e.g. a local Postgres)
+    # via host.docker.internal, including on Linux hosts
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+
+  minio:
+    image: minio/minio:latest
+    profiles: ["minio"]
+    command: server /data --console-address ":9001"
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      - MINIO_ROOT_USER=velocity
+      - MINIO_ROOT_PASSWORD=velocity-secret
+    volumes:
+      - minio_data:/data
+
+  postgres:
+    image: postgres:16-alpine
+    profiles: ["postgres"]
+    ports:
+      - "5432:5432"
+    environment:
+      - POSTGRES_USER=velocity
+      - POSTGRES_PASSWORD=velocity
+      - POSTGRES_DB=velocity
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+
+volumes:
+  velocity_data:
+  minio_data:
+  pg_data:

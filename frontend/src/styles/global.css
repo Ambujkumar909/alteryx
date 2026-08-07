@@ -1,0 +1,178 @@
+@import '@fontsource-variable/inter';
+@import '@fontsource-variable/fraunces';
+@import '@fontsource-variable/jetbrains-mono';
+@import './tokens.css';
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  font-family: var(--font-ui);
+  font-size: var(--fs-13);
+  line-height: 1.45;
+  color: var(--v-text);
+  background: var(--v-bg-void);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  overflow: hidden;
+  font-feature-settings: 'cv01', 'cv03', 'ss01';
+}
+
+#root {
+  display: flex;
+  flex-direction: column;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  border: none;
+  background: none;
+  padding: 0;
+}
+
+input,
+textarea,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+::selection {
+  background: color-mix(in srgb, var(--v-brand) 38%, transparent);
+  color: var(--v-text);
+}
+
+/* --- Scrollbars: thin, subtle, on-brand --- */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--v-line-strong) transparent;
+}
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--v-line-strong);
+  border-radius: var(--r-pill);
+  border: 3px solid transparent;
+  background-clip: content-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #3a4258;
+  background-clip: content-box;
+}
+
+/* --- Focus ring: keyboard only --- */
+:focus-visible {
+  outline: 2px solid var(--v-brand-hi);
+  outline-offset: 1px;
+  border-radius: var(--r-sm);
+}
+
+/* --- Utility --- */
+.mono {
+  font-family: var(--font-mono);
+  font-feature-settings: 'zero', 'ss01';
+}
+.display {
+  font-family: var(--font-display);
+}
+.spin {
+  animation: v-spin 0.8s linear infinite;
+}
+.num {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: 'tnum';
+}
+
+@keyframes v-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes v-dash-flow {
+  to {
+    stroke-dashoffset: -24;
+  }
+}
+@keyframes v-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+@keyframes v-rise {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+@keyframes v-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes v-shimmer {
+  to {
+    background-position: 200% 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+}
+
+/* Error boundary fallback — a panel fault degrades gracefully, never blanks the app */
+.v-errbound {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 100%;
+  min-height: 160px;
+  padding: 24px;
+  text-align: center;
+  color: var(--v-text-dim);
+}
+.v-errbound .lucide { color: var(--v-warn, #c98a00); }
+.v-errbound-ttl { font-weight: 600; color: var(--v-text); }
+.v-errbound-msg {
+  font-size: var(--fs-12);
+  color: var(--v-text-muted);
+  max-width: 420px;
+  word-break: break-word;
+  font-family: var(--font-mono);
+}

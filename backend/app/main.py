@@ -1,0 +1,2140 @@
+"""Velocity backend — DuckDB engine over Parquet.
+
+Ingests any CSV / TSV / JSON / Parquet / Excel into Parquet (columnar), registers
+it as a DuckDB view, and serves windowed previews + fused-SQL workflow runs.
+Handles 100M+ rows out-of-core (DuckDB spills to disk; never OOMs).
+"""
+from __future__ import annotations
+import json
+import os
+import re
+import shutil
+import uuid
+from pathlib import Path
+from typing import Any
+
+import duckdb
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+
+from .engine import compile_workflow, CompileError, mg_names, safe_ident
+from .vel import vel_to_sql
+from .vel import VelError
+from .udfs import register_udfs
+from . import connectors
+
+DATA_DIR = Path(os.environ.get("VELOCITY_DATA", Path(__file__).parent / "data"))
+PARQUET_DIR = DATA_DIR / "parquet"
+UPLOAD_DIR = DATA_DIR / "uploads"
+CATALOG_FILE = DATA_DIR / "catalog.json"
+DB_FILE = str(DATA_DIR / "velocity.duckdb")
+for d in (PARQUET_DIR, UPLOAD_DIR):
+    d.mkdir(parents=True, exist_ok=True)
+
+app = FastAPI(title="Velocity Engine", version="0.1.0")
+
+
+@app.exception_handler(Exception)
+async def _unhandled_exception_guard(request, exc):
+    """Last line of defense: no request ever dies as an unstructured crash.
+    Unexpected faults return a clean, actionable JSON error (and are logged)."""
+    import logging
+    from fastapi.responses import JSONResponse
+    logging.getLogger("velocity").exception("unhandled error on %s", request.url.path)
+    return JSONResponse(status_code=500, content={
+        "detail": f"Unexpected engine error: {type(exc).__name__}: {str(exc)[:300]}",
+    })
+
+
+@app.on_event("startup")
+def _sweep_orphans() -> None:
+    """Disk hygiene: remove parquet/upload files no longer referenced by the catalog
+    (accumulate from deleted datasets and aborted runs)."""
+    referenced = set()
+    for meta in CATALOG.values():
+        for key in ("parquet", "raw"):
+            if meta.get(key):
+                referenced.add(Path(meta[key]).name)
+    removed = 0
+    for folder in (PARQUET_DIR, UPLOAD_DIR):
+        try:
+            for f in folder.iterdir():
+                if f.is_file() and f.name not in referenced:
+                    try:
+                        f.unlink()
+                        removed += 1
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    if removed:
+        print(f"[velocity] startup sweep removed {removed} orphaned data files")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def con() -> duckdb.DuckDBPyConnection:
+    # IN-MEMORY connection per request. Nothing persistent lives in DuckDB (catalog
+    # is JSON, data is parquet, all views/tables are TEMP), so a shared DB file only
+    # added a write lock that made concurrent requests fail with transient 500s.
+    # In-memory = zero lock contention, true request concurrency. Spill-to-disk via
+    # temp_directory keeps big queries out-of-core.
+    c = duckdb.connect()
+    c.execute("PRAGMA threads=4")
+    c.execute("PRAGMA memory_limit='4GB'")
+    c.execute(f"PRAGMA temp_directory='{(DATA_DIR / 'tmp').as_posix()}'")
+    c.execute("PRAGMA max_temp_directory_size='50GB'")
+    register_udfs(c)  # xml_to_json, json_flatten, title_case
+    return c
+
+
+# ------------------------------- catalog -------------------------------
+def load_catalog() -> dict[str, Any]:
+    if CATALOG_FILE.exists():
+        return json.loads(CATALOG_FILE.read_text())
+    return {}
+
+
+import threading
+_persist_lock = threading.Lock()  # concurrent requests must not interleave JSON writes
+
+
+def save_catalog(cat: dict[str, Any]) -> None:
+    with _persist_lock:
+        CATALOG_FILE.write_text(json.dumps(cat, indent=2))
+
+
+CATALOG = load_catalog()
+
+CONN_FILE = DATA_DIR / "connections.json"
+
+
+def load_conns() -> dict[str, Any]:
+    if CONN_FILE.exists():
+        return json.loads(CONN_FILE.read_text())
+    return {}
+
+
+def save_conns(c: dict[str, Any]) -> None:
+    with _persist_lock:
+        CONN_FILE.write_text(json.dumps(c, indent=2))
+
+
+CONNS = load_conns()
+
+
+def view_name(dsid: str) -> str:
+    return f'"ds_{dsid}"'
+
+
+def register_views(c: duckdb.DuckDBPyConnection, ids: "set[str] | None" = None) -> None:
+    """Register dataset views. Pass a set of ids to register ONLY those (fast) —
+    registering the whole catalog (hundreds of datasets) on every request was the
+    dominant per-request cost. ids=None registers everything (raw-SQL /api/query)."""
+    items = CATALOG.items() if ids is None else [(k, CATALOG[k]) for k in ids if k in CATALOG]
+    for dsid, meta in items:
+        p = Path(meta["parquet"]).as_posix()
+        c.execute(f"CREATE OR REPLACE VIEW ds_{dsid} AS SELECT * FROM read_parquet('{p}')")
+
+
+def _make_probe(c: duckdb.DuckDBPyConnection):
+    """Schema probe for the compiler (Data Cleansing type-awareness): LIMIT-0 for
+    column names/types; stats=True adds per-column non-null counts (one scan).
+    probe.fetchrow(sql) runs an arbitrary aggregate and returns its single row —
+    used by tools whose SQL depends on data VALUES (Auto Field)."""
+    def probe(sql: str, stats: bool = False) -> list[dict]:
+        arr = c.execute(f"SELECT * FROM ({sql}) _pb LIMIT 0").arrow()
+        meta = [{"name": f.name, "type": _simple_type(str(f.type))} for f in arr.schema]
+        if stats and meta:
+            counts = c.execute(f"SELECT count(COLUMNS(*)) FROM ({sql}) _pb").fetchone()
+            for m, v in zip(meta, counts):
+                m["nonnull"] = v
+        return meta
+    probe.fetchrow = lambda sql: c.execute(sql).fetchone()  # type: ignore[attr-defined]
+    return probe
+
+
+def _wf_ids(workflow: dict) -> "set[str]":
+    """Dataset ids actually referenced by a workflow's input nodes (config.source)."""
+    ids: set[str] = set()
+    for n in workflow.get("nodes", []):
+        src = (n.get("config") or {}).get("source")
+        if isinstance(src, str) and src:
+            src = src.replace("upload:", "")
+            if src in CATALOG:
+                ids.add(src)
+    return ids
+
+
+def _union_find(edges: list[tuple[str, str]]) -> dict[str, str]:
+    """Near-linear connected components. Returns node -> component label (the
+    lexicographically smallest node in the component, for a deterministic id)."""
+    parent: dict[str, str] = {}
+
+    def find(x: str) -> str:
+        parent.setdefault(x, x)
+        root = x
+        while parent[root] != root:
+            root = parent[root]
+        while parent[x] != root:  # path compression
+            parent[x], x = root, parent[x]
+        return root
+
+    for a, b in edges:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[ra] = rb
+    # relabel each component by its smallest member (stable, deterministic)
+    root_min: dict[str, str] = {}
+    for n in list(parent.keys()):
+        r = find(n)
+        if r not in root_min or n < root_min[r]:
+            root_min[r] = n
+    return {n: root_min[find(n)] for n in parent}
+
+
+# ------------------------------ In-Database ------------------------------
+_INDB_AGG = {"sum": "sum", "avg": "avg", "mean": "avg", "min": "min", "max": "max",
+             "count": "count", "countdistinct": "count_distinct"}
+
+
+def _conn_iq(cid: str):
+    """Per-dialect identifier quoter + the quote char VEL should emit."""
+    conn = CONNS.get(cid, {})
+    return (lambda n: connectors.quote_ident(conn, n)), ("`" if conn.get("type") == "mysql" else '"')
+
+
+def _indb_compose(nid: str, nodes: dict, edges: list, ctx: "dict | None" = None) -> tuple[str, str]:
+    """Compose the REMOTE SQL for an In-DB node chain. Returns (sql, connection_id).
+    Pure SQL-pushdown: filtering/joins/aggregation run on the remote database.
+    ctx = {"c": duckdb conn, "workflow": dict} — needed only by Data Stream In,
+    which stages in-memory data into the database as a table."""
+    node = nodes.get(nid)
+    if not node:
+        raise CompileError(f"Unknown In-DB node {nid}")
+    tool = node["toolId"]
+    cfg = node.get("config", {}) or {}
+
+    def upstream(anchor: str = "input") -> tuple[str, str]:
+        ins = [e for e in edges if e["target"] == nid and e["targetAnchor"] == anchor]
+        if not ins:
+            raise CompileError(f"In-DB node has no '{anchor}' input — start the chain with In-DB Connect.")
+        src = ins[0]["source"]
+        st = nodes.get(src, {}).get("toolId", "")
+        if not st.startswith("velocity.indb."):
+            raise CompileError("In-DB tools accept only In-DB inputs. Use Data Stream In to bridge in-memory data.")
+        return _indb_compose(src, nodes, edges, ctx)
+
+    if tool == "velocity.indb.connect":
+        cid = cfg.get("connId") or ""
+        if cid not in CONNS:
+            raise CompileError("In-DB Connect: pick a saved database connection first.")
+        iq, _ = _conn_iq(cid)
+        if str(cfg.get("query") or "").strip():
+            return f"SELECT * FROM ({cfg['query']}) _q", cid
+        table = cfg.get("table") or ""
+        if not table:
+            raise CompileError("In-DB Connect: pick a table.")
+        schema = cfg.get("schema") or ""
+        ident = (iq(schema) + "." if schema else "") + iq(table)
+        return f"SELECT * FROM {ident}", cid
+
+    if tool == "velocity.indb.streamin":
+        # Data Stream In: run the in-memory upstream in DuckDB, stage the result
+        # into the database as a table, and continue the chain remotely.
+        cid = cfg.get("connId") or ""
+        if cid not in CONNS:
+            raise CompileError("Data Stream In: pick a saved database connection first.")
+        if not ctx:
+            raise CompileError("Data Stream In requires an execution context.")
+        ins = [e for e in edges if e["target"] == nid and e["targetAnchor"] == "input"]
+        if not ins:
+            raise CompileError("Data Stream In has no input.")
+        src = ins[0]
+        up_sql = compile_workflow(ctx["workflow"], src["source"], src["sourceAnchor"],
+                                  lambda s: view_name(s.replace("upload:", "")), probe=_make_probe(ctx["c"]))
+        arr = ctx["c"].execute(f"SELECT * FROM ({up_sql}) _q").arrow()
+        staging = safe_ident("velostream_", nid).lower()
+        connectors.write_table(CONNS[cid], staging, arr, mode="overwrite")
+        iq, _ = _conn_iq(cid)
+        return f"SELECT * FROM {iq(staging)}", cid
+
+    if tool == "velocity.indb.filter":
+        up, cid = upstream()
+        _, vq = _conn_iq(cid)
+        cond = vel_to_sql(cfg.get("expression", "TRUE"), portable=True, ident_quote=vq)
+        return f"SELECT * FROM ({up}) _f WHERE {cond}", cid
+
+    if tool == "velocity.indb.formula":
+        up, cid = upstream()
+        iq, vq = _conn_iq(cid)
+        tgt = iq(str(cfg.get("target") or "NewField"))
+        expr = vel_to_sql(cfg.get("expression", "NULL"), portable=True, ident_quote=vq)
+        return f"SELECT _t.*, ({expr}) AS {tgt} FROM ({up}) _t", cid
+
+    if tool == "velocity.indb.select":
+        up, cid = upstream()
+        iq, _ = _conn_iq(cid)
+        keep = cfg.get("keep") or []
+        cols = ", ".join(iq(str(k)) for k in keep) or "*"
+        return f"SELECT {cols} FROM ({up}) _s", cid
+
+    if tool == "velocity.indb.sample":
+        up, cid = upstream()
+        n = max(1, int(cfg.get("n", 100) or 100))
+        return f"SELECT * FROM ({up}) _sm LIMIT {n}", cid
+
+    if tool == "velocity.indb.union":
+        ins = [e for e in edges if e["target"] == nid and e["targetAnchor"] == "input"]
+        if len(ins) < 2:
+            raise CompileError("In-DB Union needs at least two inputs.")
+        parts, cid = [], None
+        for e in ins:
+            st = nodes.get(e["source"], {}).get("toolId", "")
+            if not st.startswith("velocity.indb."):
+                raise CompileError("In-DB Union accepts only In-DB inputs.")
+            sql, c2 = _indb_compose(e["source"], nodes, edges, ctx)
+            if cid is not None and c2 != cid:
+                raise CompileError("In-DB Union: all inputs must use the same database connection.")
+            cid = c2
+            parts.append(f"SELECT * FROM ({sql}) _u{len(parts)}")
+        return " UNION ALL ".join(parts), cid  # type: ignore[return-value]
+
+    if tool == "velocity.indb.summarize":
+        up, cid = upstream()
+        iq, _ = _conn_iq(cid)
+        grp = cfg.get("groupBy") or []
+        gcols = ", ".join(iq(str(g)) for g in grp)
+        sel = [gcols] if gcols else []
+        for a in (cfg.get("aggs") or []):
+            fn = _INDB_AGG.get(a.get("fn", "sum"))
+            if not fn or not a.get("column"):
+                continue
+            col = iq(str(a.get("column", "")))
+            alias = iq(str(a.get("as") or f"{a.get('fn')}_{a.get('column')}"))
+            sel.append(f"count(DISTINCT {col}) AS {alias}" if fn == "count_distinct" else f"{fn}({col}) AS {alias}")
+        if len(sel) == (1 if gcols else 0):
+            sel.append(f"count(*) AS {iq('Count')}")
+        gb = f" GROUP BY {gcols}" if gcols else ""
+        return f"SELECT {', '.join(s for s in sel if s)} FROM ({up}) _g{gb}", cid
+
+    if tool == "velocity.indb.join":
+        lsql, lcid = upstream("left")
+        rsql, rcid = upstream("right")
+        if lcid != rcid:
+            raise CompileError("In-DB Join: both sides must use the same database connection.")
+        iq, _ = _conn_iq(lcid)
+        lk = str(cfg.get("leftKey") or "")
+        rk = str(cfg.get("rightKey") or lk)
+        if not lk:
+            raise CompileError("In-DB Join: set the join key.")
+        if lk == rk:
+            return f"SELECT * FROM ({lsql}) _l JOIN ({rsql}) _r USING ({iq(lk)})", lcid
+        return f"SELECT _l.*, _r.* FROM ({lsql}) _l JOIN ({rsql}) _r ON _l.{iq(lk)} = _r.{iq(rk)}", lcid
+
+    if tool in ("velocity.indb.stream", "velocity.indb.write"):
+        return upstream()
+
+    raise CompileError(f"Unsupported In-DB tool: {tool}")
+
+
+def register_indb(c: duckdb.DuckDBPyConnection, workflow: dict, target: str, schema_only: bool = False) -> None:
+    """Materialize the In-DB frontier nodes the compiled plan will reference:
+    walk upstream from the target; the FIRST In-DB node on each path is executed
+    remotely (full pushdown SQL) and registered as temp view indbout_<id>.
+    schema_only=True wraps in LIMIT 0 for instant column fetches."""
+    nodes = {n["id"]: n for n in workflow.get("nodes", [])}
+    edges = workflow.get("edges", [])
+    if not any(n.get("toolId", "").startswith("velocity.indb.") for n in nodes.values()):
+        return
+    frontier: set[str] = set()
+    seen: set[str] = set()
+    stack = [target]
+    while stack:
+        nid = stack.pop()
+        if nid in seen or nid not in nodes:
+            continue
+        seen.add(nid)
+        if nodes[nid].get("toolId", "").startswith("velocity.indb."):
+            frontier.add(nid)
+            continue  # remote chain handles everything upstream of here
+        stack.extend(e["source"] for e in edges if e["target"] == nid)
+    ctx = {"c": c, "workflow": workflow}
+    for nid in frontier:
+        sql, cid = _indb_compose(nid, nodes, edges, ctx)
+        if schema_only:
+            sql = f"SELECT * FROM ({sql}) _z LIMIT 0"
+        try:
+            arr = connectors.read_sql(CONNS[cid], sql)
+        except connectors.ConnError as e:
+            raise CompileError(f"In-DB query failed on the database: {e}") from e
+        c.register(safe_ident("indbout_", nid), arr)
+
+
+def register_makegroups(c: duckdb.DuckDBPyConnection, workflow: dict) -> None:
+    """Materialize each Make Group node's output as a temp view `mgout_<id>` using
+    union-find (avoids the O(N^2) SQL transitive-closure that hangs on dense graphs)."""
+    import pyarrow as pa
+
+    nodes = {n["id"]: n for n in workflow.get("nodes", [])}
+    wf_edges = workflow.get("edges", [])
+    mg_ids = [nid for nid, n in nodes.items() if n.get("toolId") == "velocity.makegroup"]
+    if not mg_ids:
+        return
+    resolve = lambda s: view_name(s.replace("upload:", ""))  # noqa: E731
+    pending = list(mg_ids)
+    for _ in range(len(pending) + 1):  # multiple passes so chained make-groups resolve in order
+        progressed = False
+        still: list[str] = []
+        for nid in pending:
+            cfg = nodes[nid].get("config", {}) or {}
+            k1, k2 = cfg.get("key1"), cfg.get("key2")
+            ins = [e for e in wf_edges if e["target"] == nid]
+            out_name, map_name = mg_names(nid)  # sanitized (node ids may contain hyphens)
+            try:
+                if not ins:
+                    raise CompileError("Make Group has no input")
+                src = ins[0]
+                inp_sql = compile_workflow(workflow, src["source"], src["sourceAnchor"], resolve, probe=_make_probe(c))
+                if not k1 or not k2:
+                    c.execute(f'CREATE OR REPLACE TEMP VIEW "{out_name}" AS SELECT *, NULL AS "GroupID" FROM ({inp_sql})')
+                    progressed = True
+                    continue
+                qk1, qk2 = k1.replace('"', '""'), k2.replace('"', '""')
+                pairs = c.execute(
+                    f'SELECT DISTINCT CAST("{qk1}" AS VARCHAR) a, CAST("{qk2}" AS VARCHAR) b '
+                    f'FROM ({inp_sql}) WHERE "{qk1}" IS NOT NULL AND "{qk2}" IS NOT NULL'
+                ).fetchall()
+                comp = _union_find([(a, b) for a, b in pairs])
+                mode = (cfg.get("output") or "tag").lower()
+                if mode == "mapping":
+                    # Alteryx-native output: one row per distinct key value, columns Group + Key,
+                    # Group = the component's min-member value (singletons map to themselves).
+                    vals = c.execute(
+                        f'SELECT DISTINCT v FROM ('
+                        f'SELECT CAST("{qk1}" AS VARCHAR) v FROM ({inp_sql}) WHERE "{qk1}" IS NOT NULL '
+                        f'UNION SELECT CAST("{qk2}" AS VARCHAR) FROM ({inp_sql}) WHERE "{qk2}" IS NOT NULL)'
+                    ).fetchall()
+                    keys = [r[0] for r in vals]
+                    mp = pa.table({"Group": pa.array([comp.get(k, k) for k in keys], pa.string()),
+                                   "Key": pa.array(keys, pa.string())})
+                    c.register(map_name, mp)
+                    c.execute(f'CREATE OR REPLACE TEMP VIEW "{out_name}" AS SELECT "Group", "Key" FROM {map_name} ORDER BY "Group", "Key"')
+                    progressed = True
+                    continue
+                nodes_arr = list(comp.keys())
+                mp = pa.table({"__node": pa.array(nodes_arr, pa.string()),
+                               "__root": pa.array([comp[n] for n in nodes_arr], pa.string())})
+                c.register(map_name, mp)
+                # Default "tag" mode: GroupID = dense sequential integer (1..K),
+                # GroupSize = rows per group, both surfaced as the FIRST columns.
+                c.execute(
+                    f'CREATE OR REPLACE TEMP VIEW "{out_name}" AS '
+                    f'SELECT dense_rank() OVER (ORDER BY __lbl) AS "GroupID", '
+                    f'count(*) OVER (PARTITION BY __lbl) AS "GroupSize", '
+                    f'base.* EXCLUDE (__lbl) '
+                    f'FROM (SELECT s.*, COALESCE(m1.__root, m2.__root, CAST(s."{qk1}" AS VARCHAR), '
+                    f'CAST(s."{qk2}" AS VARCHAR), \'r\' || CAST(row_number() OVER () AS VARCHAR)) AS __lbl '
+                    f'FROM ({inp_sql}) s '
+                    f'LEFT JOIN {map_name} m1 ON m1.__node = CAST(s."{qk1}" AS VARCHAR) '
+                    f'LEFT JOIN {map_name} m2 ON m2.__node = CAST(s."{qk2}" AS VARCHAR)) base'
+                )
+                progressed = True
+            except Exception:  # noqa: BLE001 - likely depends on another make-group not yet built
+                still.append(nid)
+        pending = still
+        if not pending or not progressed:
+            break
+
+
+# ----------------------------- predictive ------------------------------
+PRED_MODEL_KINDS = {
+    "velocity.linreg": "linreg", "velocity.logreg": "logreg", "velocity.dtree": "dtree",
+    "velocity.rforest": "rforest", "velocity.gbm": "gbm",
+}
+TS_MODEL_KINDS = {"velocity.ets": "ets", "velocity.arima": "arima"}
+PRED_TOOLS = set(PRED_MODEL_KINDS) | set(TS_MODEL_KINDS) | {
+    "velocity.score", "velocity.tsforecast",
+    "velocity.crossval", "velocity.modelcompare", "velocity.tscompare",
+}
+MODELS_DIR = DATA_DIR / "models"
+
+
+def _model_label(tool_id: str, node_id: str) -> str:
+    """Display label for a model in comparison outputs: kind + node-id suffix."""
+    kind = tool_id.split(".")[-1]
+    return f"{kind}_{safe_ident('', node_id)[-4:]}"
+
+
+def _pred_sig(c: duckdb.DuckDBPyConnection, workflow: dict, inp_sql: str) -> str:
+    """Cache signature for a trained model: the upstream SQL plus size+mtime of every
+    referenced dataset file — retrain whenever the data or the pipeline changes."""
+    stamps = []
+    for dsid in sorted(_wf_ids(workflow)):
+        meta = CATALOG.get(dsid) or {}
+        try:
+            st = Path(meta.get("parquet", "")).stat()
+            stamps.append(f"{dsid}:{st.st_size}:{int(st.st_mtime)}")
+        except OSError:
+            stamps.append(dsid)
+    return inp_sql + "||" + ",".join(stamps)
+
+
+def register_predictive(c: duckdb.DuckDBPyConnection, workflow: dict, target: str) -> None:
+    """Materialize predictive/time-series nodes reachable upstream of `target` (like
+    register_indb): train (or load cached) models, then register temp views
+    pdout_<sid>_model / _report (model tools) and pdout_<sid>_output (Score /
+    TS Forecast). Models cached on disk keyed by (upstream SQL + data stamps + config)."""
+    import pyarrow as pa
+    from . import predictive as P
+
+    nodes = {n["id"]: n for n in workflow.get("nodes", [])}
+    edges = workflow.get("edges", [])
+    if not any(n.get("toolId") in PRED_TOOLS for n in nodes.values()):
+        return
+
+    # predictive nodes reachable upstream of the target (inclusive)
+    wanted: set[str] = set()
+    seen: set[str] = set()
+    stack = [target]
+    while stack:
+        nid = stack.pop()
+        if nid in seen or nid not in nodes:
+            continue
+        seen.add(nid)
+        if nodes[nid].get("toolId") in PRED_TOOLS:
+            wanted.add(nid)
+        stack.extend(e["source"] for e in edges if e["target"] == nid)
+    if not wanted:
+        return
+
+    # topological order among predictive nodes (Score depends on its model node)
+    def _upstream_preds(nid: str) -> set[str]:
+        out: set[str] = set()
+        st = [e["source"] for e in edges if e["target"] == nid]
+        vis: set[str] = set()
+        while st:
+            u = st.pop()
+            if u in vis or u not in nodes:
+                continue
+            vis.add(u)
+            if nodes[u].get("toolId") in PRED_TOOLS:
+                out.add(u)
+                continue
+            st.extend(e["source"] for e in edges if e["target"] == u)
+        return out
+
+    deps = {nid: _upstream_preds(nid) & wanted for nid in wanted}
+    order: list[str] = []
+    while deps:
+        ready = [nid for nid, d in deps.items() if not (d - set(order))]
+        if not ready:
+            raise CompileError("Predictive tools form a cycle — check the connections.")
+        for nid in sorted(ready):
+            order.append(nid)
+            del deps[nid]
+
+    resolve = lambda s: view_name(s.replace("upload:", ""))  # noqa: E731
+    bundles: dict[str, dict] = {}  # node id -> trained bundle (this request)
+
+    def _bundle_for(nid: str) -> dict:
+        if nid in bundles:
+            return bundles[nid]
+        raise CompileError("Connect a model tool (its O anchor) to the model input.")
+
+    def _input_edge(nid: str, anchor: str):
+        for e in edges:
+            if e["target"] == nid and e.get("targetAnchor", "input") == anchor:
+                return e
+        return None
+
+    def _fetch_df(src_edge) -> "tuple[Any, str]":
+        inp_sql = compile_workflow(workflow, src_edge["source"], src_edge["sourceAnchor"],
+                                   resolve, probe=_make_probe(c))
+        return c.execute(f"SELECT * FROM ({inp_sql}) _p").df(), inp_sql
+
+    def _reg(name: str, rows: list[dict]) -> None:
+        if rows:
+            # arrow rejects mixed-type columns (e.g. a report with 'Model: ARIMA(1,1,1)'
+            # alongside numeric stats) — stringify only columns that mix str with numbers
+            keys = {k for r in rows for k in r}
+            for k in keys:
+                types = {type(r[k]) for r in rows if k in r and r[k] is not None}
+                if len(types) > 1 and str in types:
+                    for r in rows:
+                        if k in r and r[k] is not None and not isinstance(r[k], str):
+                            v = r[k]
+                            r[k] = f"{v:g}" if isinstance(v, float) else str(v)
+            tbl = pa.Table.from_pylist(rows)
+        else:
+            tbl = pa.table({"Message": pa.array(["(no output)"], pa.string())})
+        c.register(name, tbl)
+
+    for nid in order:
+        node = nodes[nid]
+        tool = node.get("toolId", "")
+        cfg = node.get("config", {}) or {}
+        sid = safe_ident("pd_", nid)
+
+        if tool in PRED_MODEL_KINDS or tool in TS_MODEL_KINDS:
+            edge = _input_edge(nid, "input")
+            if not edge:
+                raise CompileError(f"{tool.split('.')[-1]}: connect training data to the input.")
+            df, inp_sql = _fetch_df(edge)
+            key = P.bundle_key(_pred_sig(c, workflow, inp_sql), cfg)
+            bundle = P.load_bundle(MODELS_DIR, key)
+            if bundle is None:
+                try:
+                    if tool in PRED_MODEL_KINDS:
+                        bundle = P.train_model(PRED_MODEL_KINDS[tool], df, cfg)
+                    else:
+                        bundle = P.train_ts(TS_MODEL_KINDS[tool], df, cfg)
+                except ValueError as e:
+                    raise CompileError(str(e)) from e
+                P.save_bundle(MODELS_DIR, key, bundle)
+            bundles[nid] = bundle
+            _reg(f"{sid}_model", bundle["summary"])
+            _reg(f"{sid}_report", bundle["report"])
+
+        elif tool == "velocity.score":
+            medge, dedge = _input_edge(nid, "model"), _input_edge(nid, "data")
+            if not medge:
+                raise CompileError("Score: connect a model tool's O anchor to the M input.")
+            if not dedge:
+                raise CompileError("Score: connect the data to score to the D input.")
+            bundle = bundles.get(medge["source"]) or _bundle_for(medge["source"])
+            df, _ = _fetch_df(dedge)
+            try:
+                scored = P.score_data(bundle, df, prefix=(cfg.get("prefix") or "Score").strip() or "Score")
+            except ValueError as e:
+                raise CompileError(str(e)) from e
+            c.register(f"{sid}_output", pa.Table.from_pandas(scored, preserve_index=False))
+
+        elif tool == "velocity.tsforecast":
+            medge = _input_edge(nid, "model")
+            if not medge:
+                raise CompileError("TS Forecast: connect an ETS or ARIMA tool's O anchor to the model input.")
+            bundle = bundles.get(medge["source"]) or _bundle_for(medge["source"])
+            if bundle["meta"].get("kind") not in ("ets", "arima"):
+                raise CompileError("TS Forecast needs an ETS or ARIMA model as input (not a predictive model).")
+            _reg(f"{sid}_output", P.ts_forecast(bundle, cfg))
+
+        elif tool == "velocity.crossval":
+            medges = [e for e in edges if e["target"] == nid and e.get("targetAnchor") == "model"]
+            dedge = _input_edge(nid, "data")
+            if not medges:
+                raise CompileError("Cross-Validation: connect one or more model tools to the M input.")
+            if not dedge:
+                raise CompileError("Cross-Validation: connect the training data to the D input.")
+            models = []
+            for e in medges:
+                src = nodes.get(e["source"]) or {}
+                tid = src.get("toolId", "")
+                if tid not in PRED_MODEL_KINDS:
+                    raise CompileError("Cross-Validation takes predictive model tools (use TS Compare for time series).")
+                models.append((_model_label(tid, e["source"]), PRED_MODEL_KINDS[tid], src.get("config") or {}))
+            df, _ = _fetch_df(dedge)
+            try:
+                pred_rows, fit_rows = P.cross_validate(models, df, cfg)
+            except ValueError as e:
+                raise CompileError(str(e)) from e
+            _reg(f"{sid}_data", pred_rows)
+            _reg(f"{sid}_fits", fit_rows)
+
+        elif tool == "velocity.modelcompare":
+            medges = [e for e in edges if e["target"] == nid and e.get("targetAnchor") == "model"]
+            dedge = _input_edge(nid, "data")
+            if not medges:
+                raise CompileError("Model Comparison: connect model tools' O anchors to the M input.")
+            if not dedge:
+                raise CompileError("Model Comparison: connect the holdout data to the D input.")
+            named = [(_model_label(nodes.get(e["source"], {}).get("toolId", "model"), e["source"]),
+                      bundles.get(e["source"]) or _bundle_for(e["source"])) for e in medges]
+            df, _ = _fetch_df(dedge)
+            try:
+                err_rows, pred_rows = P.compare_models(named, df, cfg)
+            except ValueError as e:
+                raise CompileError(str(e)) from e
+            _reg(f"{sid}_errors", err_rows)
+            _reg(f"{sid}_preds", pred_rows)
+
+        elif tool == "velocity.tscompare":
+            medges = [e for e in edges if e["target"] == nid and e.get("targetAnchor") == "model"]
+            dedge = _input_edge(nid, "data")
+            if not medges:
+                raise CompileError("TS Compare: connect ETS or ARIMA tools' O anchors to the M input.")
+            if not dedge:
+                raise CompileError("TS Compare: connect the holdout data (actual values) to the D input.")
+            named = [(_model_label(nodes.get(e["source"], {}).get("toolId", "model"), e["source"]),
+                      bundles.get(e["source"]) or _bundle_for(e["source"])) for e in medges]
+            df, _ = _fetch_df(dedge)
+            try:
+                stat_rows, detail_rows = P.ts_compare(named, df)
+            except ValueError as e:
+                raise CompileError(str(e)) from e
+            _reg(f"{sid}_output", stat_rows)
+            _reg(f"{sid}_detail", detail_rows)
+
+
+# ------------------------------- ingest --------------------------------
+def _describe(c: duckdb.DuckDBPyConnection, rel: str) -> list[dict[str, str]]:
+    rows = c.execute(f"DESCRIBE SELECT * FROM {rel}").fetchall()
+    return [{"name": r[0], "type": _simple_type(r[1])} for r in rows]
+
+
+def _simple_type(t: str) -> str:
+    t = t.upper()
+    if "INT" in t:
+        return "int"
+    if any(x in t for x in ("DECIMAL", "DOUBLE", "FLOAT", "REAL", "NUMERIC")):
+        return "float"
+    if "BOOL" in t:
+        return "bool"
+    if "TIMESTAMP" in t or "DATETIME" in t:
+        return "datetime"
+    if "DATE" in t:
+        return "date"
+    return "string"
+
+
+def _sniff_text(sample: str) -> tuple[str, int]:
+    """Return (delimiter, header_row_index) for a delimited text sample."""
+    sample = sample.lstrip("﻿")
+    lines = [ln for ln in sample.split("\n")]
+    probe = [ln for ln in lines[:40] if ln.strip() != ""][:25]
+    best_delim, best_score = ",", -1.0
+    for d in ("\t", ",", ";", "|"):
+        counts = [ln.count(d) + 1 for ln in probe]
+        if not counts:
+            continue
+        counts_sorted = sorted(counts)
+        mode = counts_sorted[len(counts_sorted) // 2]
+        if mode < 2:
+            continue
+        consistent = sum(1 for c in counts if c == mode) / len(counts)
+        score = mode * consistent
+        if score > best_score:
+            best_score, best_delim = score, d
+
+    def is_label(tok: str) -> bool:
+        t = tok.strip().strip('"')
+        if t == "":
+            return False
+        try:
+            float(t.replace(",", ""))
+            return False
+        except ValueError:
+            return True
+
+    # DuckDB already ignores blank leading lines, so `skip` must count only
+    # NON-EMPTY lines that appear before the real header (e.g. title rows).
+    non_empty = [ln for ln in lines if ln.strip() != ""]
+    skip = 0
+    for ln in non_empty[:20]:
+        toks = ln.split(best_delim)
+        ne = sum(1 for t in toks if t.strip() != "")
+        lab = sum(1 for t in toks if is_label(t))
+        if ne >= 2 and lab / ne >= 0.6:
+            break
+        skip += 1
+    else:
+        skip = 0
+    return best_delim, skip
+
+
+def ingest_tabular(
+    src_path: Path,
+    parquet_path: Path,
+    first_row_header: bool | None = None,
+    start_line: int = 1,
+) -> None:
+    """CSV/TSV/TXT/JSON/Parquet -> Parquet via DuckDB.
+
+    first_row_header=None / start_line=1 -> auto-detect everything (default).
+    Otherwise, honor the explicit header flag and start line for delimited text.
+    """
+    c = con()
+    p = src_path.as_posix()
+    ext = src_path.suffix.lower()
+    proj = "*"
+    if ext in (".parquet", ".pq"):
+        reader = f"read_parquet('{p}')"
+    elif ext in (".json", ".ndjson", ".jsonl"):
+        reader = f"read_json_auto('{p}')"
+    elif first_row_header is None and int(start_line or 1) <= 1:
+        with src_path.open("r", encoding="utf-8", errors="ignore") as f:
+            sample = f.read(262144)
+        delim, skip = _sniff_text(sample)
+        reader = (
+            f"read_csv('{p}', delim='{delim}', header=true, skip={skip}, "
+            "sample_size=-1, ignore_errors=true, null_padding=true, all_varchar=false)"
+        )
+    else:
+        # explicit read options
+        with src_path.open("r", encoding="utf-8", errors="ignore") as f:
+            sample = f.read(262144)
+        delim, _ = _sniff_text(sample)
+        hdr = "true" if (first_row_header is None or first_row_header) else "false"
+        skip = max(0, int(start_line or 1) - 1)
+        reader = (
+            f"read_csv('{p}', delim='{delim}', header={hdr}, skip={skip}, "
+            "sample_size=-1, ignore_errors=true, null_padding=true, all_varchar=false)"
+        )
+        if hdr == "false":
+            # DuckDB names headerless columns column0..; rename to F1..Fn (Alteryx-style)
+            desc = c.execute(f"SELECT * FROM {reader} LIMIT 0").description
+            proj = ", ".join(f'"{d[0]}" AS "F{i + 1}"' for i, d in enumerate(desc))
+    c.execute(f"COPY (SELECT {proj} FROM {reader}) TO '{parquet_path.as_posix()}' (FORMAT parquet)")
+    c.close()
+
+
+def excel_sheet_names(src_path: Path) -> list[str]:
+    """List the sheet/tab names in a workbook (in workbook order)."""
+    from python_calamine import CalamineWorkbook
+    return list(CalamineWorkbook.from_path(str(src_path)).sheet_names)
+
+
+def _dedupe_names(raw_names: list[str]) -> list[str]:
+    names, seen = [], {}
+    for i, nm in enumerate(raw_names):
+        nm = (nm or "").strip() or f"Column {i + 1}"
+        if nm in seen:
+            seen[nm] += 1
+            nm = f"{nm} {seen[nm]}"
+        else:
+            seen[nm] = 1
+        names.append(nm)
+    return names
+
+
+def _xlsx_sheet_stats(src_path: Path) -> "dict[str, tuple[int, int]] | None":
+    """Per-sheet (used-range rows, compressed bytes) read from the xlsx ZIP
+    structure — the <dimension> header of each sheet XML plus the central
+    directory — WITHOUT parsing any cells (~ms even on 200MB books).
+
+    Returns None when the file is not a readable xlsx zip (legacy OLE .xls)
+    or the layout is unexpected; callers then fall back to parse-counting.
+    """
+    import re
+    import zipfile
+    from xml.etree import ElementTree as ET
+
+    def local(tag: str) -> str:
+        return tag.rsplit("}", 1)[-1]
+
+    try:
+        with zipfile.ZipFile(str(src_path)) as z:
+            wbx = ET.fromstring(z.read("xl/workbook.xml"))
+            rels = ET.fromstring(z.read("xl/_rels/workbook.xml.rels"))
+            rid2tgt = {rel.get("Id"): rel.get("Target") or ""
+                       for rel in rels if local(rel.tag) == "Relationship"}
+            sizes = {i.filename: i.compress_size for i in z.infolist()}
+            out: dict[str, tuple[int, int]] = {}
+            for el in wbx.iter():
+                if local(el.tag) != "sheet":
+                    continue
+                name = el.get("name")
+                rid = next((v for k, v in el.attrib.items() if local(k) == "id"), None)
+                tgt = rid2tgt.get(rid, "")
+                tgt = tgt.lstrip("/") if tgt.startswith("/") else (
+                    tgt if tgt.startswith("xl/") else f"xl/{tgt}")
+                rows = 0
+                if tgt in sizes:
+                    with z.open(tgt) as f:
+                        head = f.read(4096).decode("utf-8", "ignore")
+                    m = re.search(r'<dimension ref="[A-Z]+(\d+)(?::[A-Z]+(\d+))?"', head)
+                    if m:
+                        rows = int(m.group(2) or m.group(1))
+                if name:
+                    out[name] = (rows, sizes.get(tgt, 0))
+            return out or None
+    except Exception:  # noqa: BLE001 - any structural surprise -> fallback path
+        return None
+
+
+def ingest_excel(
+    src_path: Path,
+    parquet_path: Path,
+    sheet: str | None = None,
+    first_row_header: bool | None = None,
+    start_line: int = 1,
+) -> list[str]:
+    """Excel -> Parquet. Returns the workbook's sheet names.
+
+    sheet=None            -> auto-pick the sheet with the most rows.
+    first_row_header=None  -> auto-detect the header row (may not be row 1).
+    first_row_header set   -> explicit mode: honor start_line and the header flag.
+    """
+    from python_calamine import CalamineWorkbook
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    wb = CalamineWorkbook.from_path(str(src_path))
+    sheet_names = list(wb.sheet_names)
+
+    if sheet:
+        if sheet not in sheet_names:
+            raise ValueError(
+                f"Sheet '{sheet}' not found. Available sheets: {', '.join(sheet_names)}"
+            )
+        chosen = sheet
+    else:
+        # Biggest-sheet auto-pick WITHOUT parsing cells. The old loop parsed every
+        # sheet (then the winner again) — measured at ~70% of ingest time on
+        # multi-sheet books. Zip metadata gives exact used-range rows in ~2ms.
+        est = _xlsx_sheet_stats(src_path)
+        if est and set(sheet_names) <= set(est):
+            if all(est[nm][0] > 0 for nm in sheet_names):
+                chosen = max(sheet_names, key=lambda nm: est[nm][0])
+            else:
+                # some sheet lacks a <dimension> header -> rank all by compressed
+                # size (strongly correlated with cell count) instead of mixing scales
+                chosen = max(sheet_names, key=lambda nm: est[nm][1])
+        else:
+            # legacy OLE .xls / unexpected zip layout: parse-count fallback
+            # (total_height skips the Python cell conversion the old loop paid)
+            best_rows, chosen = -1, sheet_names[0]
+            for name in sheet_names:
+                n = wb.get_sheet_by_name(name).total_height or 0
+                if n > best_rows:
+                    best_rows, chosen = n, name
+
+    data = wb.get_sheet_by_name(chosen).to_python()
+    # blank-row filter; equivalent to `any(str(x).strip() != "" for x in r)` but
+    # without a str() call per cell (non-strings incl. None never stringify blank)
+    rows = [r for r in data if any(not isinstance(x, str) or x.strip() for x in r)]
+    if not rows:
+        raise ValueError(f"Sheet '{chosen}' has no data")
+
+    def is_label(x: Any) -> bool:
+        if x is None or isinstance(x, (int, float, bool)):
+            return False
+        s = str(x).strip()
+        if s == "":
+            return False
+        try:
+            float(s.replace(",", ""))
+            return False
+        except ValueError:
+            return True
+
+    if first_row_header is None:
+        # auto: detect the header row within the first dozen rows
+        header_idx = -1
+        for i, r in enumerate(rows[:12]):
+            ne = sum(1 for x in r if str(x).strip() != "")
+            lab = sum(1 for x in r if is_label(x))
+            if ne >= 2 and lab / ne >= 0.6:
+                header_idx = i
+                break
+        if header_idx == -1:
+            header_idx = 0
+        header_row = rows[header_idx]
+        data_rows = rows[header_idx + 1:]
+        width = max((len(r) for r in rows[header_idx:]), default=0)
+        raw_names = [
+            str(header_row[i]).strip() if i < len(header_row) and header_row[i] is not None else ""
+            for i in range(width)
+        ]
+    else:
+        # explicit: skip to start_line, then treat (or not) the first row as header
+        start = max(0, int(start_line or 1) - 1)
+        rows = rows[start:]
+        if not rows:
+            raise ValueError(f"No rows left after start line {start_line}")
+        width = max((len(r) for r in rows), default=0)
+        if first_row_header:
+            header_row = rows[0]
+            data_rows = rows[1:]
+            raw_names = [
+                str(header_row[i]).strip() if i < len(header_row) and header_row[i] is not None else ""
+                for i in range(width)
+            ]
+        else:
+            data_rows = rows
+            raw_names = [f"F{i + 1}" for i in range(width)]
+
+    names = _dedupe_names(raw_names)
+
+    cols: list[list[Any]] = [[] for _ in range(width)]
+    for r in data_rows:
+        for i in range(width):
+            cols[i].append(r[i] if i < len(r) else None)
+
+    arrays = []
+    for i in range(width):
+        try:
+            arrays.append(pa.array(cols[i]))
+        except (pa.ArrowInvalid, pa.ArrowTypeError):
+            arrays.append(pa.array([None if v is None else str(v) for v in cols[i]]))
+    table = pa.table(arrays, names=names)
+    pq.write_table(table, str(parquet_path))
+    return sheet_names
+
+
+class DatasetInfo(BaseModel):
+    id: str
+    name: str
+    rows: int
+    columns: list[dict[str, str]]
+    kind: str = ""                       # "excel" | "tabular" | ""
+    sheets: list[str] = []               # workbook sheet names (Excel only)
+    opts: dict[str, Any] = {}            # active read options {sheet, firstRowHeader, startLine}
+
+
+def _dataset_info(dsid: str, v: dict[str, Any]) -> DatasetInfo:
+    return DatasetInfo(
+        id=dsid, name=v["name"], rows=v["rows"], columns=v["columns"],
+        kind=v.get("kind", ""), sheets=v.get("sheets", []),
+        opts=v.get("opts", {}),
+    )
+
+
+@app.get("/health")
+def health() -> dict[str, Any]:
+    return {"ok": True, "datasets": len(CATALOG)}
+
+
+@app.get("/api/datasets")
+def list_datasets() -> list[DatasetInfo]:
+    return [_dataset_info(k, v) for k, v in CATALOG.items()]
+
+
+@app.post("/api/datasets", response_model=DatasetInfo)
+async def upload_dataset(file: UploadFile = File(...)) -> DatasetInfo:
+    dsid = uuid.uuid4().hex[:12]
+    name = file.filename or f"dataset-{dsid}"
+    raw = UPLOAD_DIR / f"{dsid}_{name}"
+    with raw.open("wb") as f:
+        shutil.copyfileobj(file.file, f)
+    parquet = PARQUET_DIR / f"{dsid}.parquet"
+    # Route by CONTENT, not extension: many ERP "xls" files are really TSV/HTML.
+    with raw.open("rb") as fh:
+        magic = fh.read(8)
+    is_zip = magic[:2] == b"PK"                       # real .xlsx / .ods
+    is_ole = magic[:4] == b"\xd0\xcf\x11\xe0"          # real legacy .xls (BIFF)
+    kind = "excel" if (is_zip or is_ole) else "tabular"
+    sheets: list[str] = []
+    try:
+        if kind == "excel":
+            sheets = ingest_excel(raw, parquet)
+        else:
+            ingest_tabular(raw, parquet)
+    except Exception as e:  # noqa: BLE001
+        # last-resort fallback: try the other path
+        try:
+            if kind == "excel":
+                ingest_tabular(raw, parquet)
+                kind, sheets = "tabular", []
+            else:
+                sheets = ingest_excel(raw, parquet)
+                kind = "excel"
+        except Exception:  # noqa: BLE001
+            raise HTTPException(400, f"Could not ingest file: {e}") from e
+
+    c = con()
+    c.execute(f"CREATE OR REPLACE VIEW ds_{dsid} AS SELECT * FROM read_parquet('{parquet.as_posix()}')")
+    cols = _describe(c, f"ds_{dsid}")
+    rows = c.execute(f"SELECT count(*) FROM ds_{dsid}").fetchone()[0]
+    c.close()
+
+    CATALOG[dsid] = {
+        "name": name, "parquet": str(parquet), "rows": rows, "columns": cols,
+        "raw": str(raw), "kind": kind, "sheets": sheets,
+        "opts": {"sheet": None, "firstRowHeader": None, "startLine": 1},
+    }
+    save_catalog(CATALOG)
+    return _dataset_info(dsid, CATALOG[dsid])
+
+
+@app.delete("/api/datasets/{dsid}")
+def delete_dataset(dsid: str) -> dict[str, bool]:
+    meta = CATALOG.pop(dsid, None)
+    if meta:
+        for key in ("parquet", "raw"):
+            p = meta.get(key)
+            if p:
+                try:
+                    Path(p).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        save_catalog(CATALOG)
+    return {"ok": meta is not None}
+
+
+@app.get("/api/datasets/{dsid}/preview")
+def preview_dataset(dsid: str, offset: int = 0, limit: int = 200) -> dict[str, Any]:
+    if dsid not in CATALOG:
+        raise HTTPException(404, "Unknown dataset")
+    c = con()
+    register_views(c, {dsid})
+    rel = c.execute(f"SELECT * FROM ds_{dsid} LIMIT {int(limit)} OFFSET {int(offset)}").arrow()
+    c.close()
+    return _arrow_to_payload(rel, CATALOG[dsid]["rows"])
+
+
+class ReparseReq(BaseModel):
+    sheet: str | None = None
+    firstRowHeader: bool | None = None
+    startLine: int | None = 1
+
+
+@app.post("/api/datasets/{dsid}/reparse", response_model=DatasetInfo)
+def reparse_dataset(dsid: str, req: ReparseReq) -> DatasetInfo:
+    """Re-read the original uploaded file with new read options (sheet / header /
+    start line) and refresh the dataset in place. This is what makes the Input
+    Data tool's Excel-sheet and header options actually take effect."""
+    meta = CATALOG.get(dsid)
+    if not meta:
+        raise HTTPException(404, "Unknown dataset")
+    raw = Path(meta.get("raw", ""))
+    if not meta.get("raw") or not raw.exists():
+        raise HTTPException(400, "Original file is no longer available to re-parse.")
+    parquet = PARQUET_DIR / f"{dsid}.parquet"
+    kind = meta.get("kind", "tabular")
+    start_line = int(req.startLine or 1)
+    try:
+        if kind == "excel":
+            sheets = ingest_excel(
+                raw, parquet, sheet=req.sheet,
+                first_row_header=req.firstRowHeader, start_line=start_line,
+            )
+        else:
+            ingest_tabular(
+                raw, parquet,
+                first_row_header=req.firstRowHeader, start_line=start_line,
+            )
+            sheets = meta.get("sheets", [])
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, f"Re-parse failed: {e}") from e
+
+    c = con()
+    c.execute(f"CREATE OR REPLACE VIEW ds_{dsid} AS SELECT * FROM read_parquet('{parquet.as_posix()}')")
+    cols = _describe(c, f"ds_{dsid}")
+    rows = c.execute(f"SELECT count(*) FROM ds_{dsid}").fetchone()[0]
+    c.close()
+
+    meta.update({
+        "rows": rows, "columns": cols, "sheets": sheets,
+        "opts": {"sheet": req.sheet, "firstRowHeader": req.firstRowHeader, "startLine": start_line},
+    })
+    save_catalog(CATALOG)
+    return _dataset_info(dsid, meta)
+
+
+class ConnRequest(BaseModel):
+    name: str
+    type: str  # postgres | mysql | mssql
+    host: str
+    port: int | None = None
+    database: str
+    user: str
+    password: str = ""
+
+
+class ConnInfo(BaseModel):
+    id: str
+    name: str
+    type: str
+    host: str
+    database: str
+
+
+def _conn_public(cid: str, c: dict[str, Any]) -> ConnInfo:
+    return ConnInfo(id=cid, name=c["name"], type=c["type"], host=c["host"], database=c["database"])
+
+
+@app.get("/api/connections")
+def list_connections() -> list[ConnInfo]:
+    return [_conn_public(k, v) for k, v in CONNS.items()]
+
+
+@app.post("/api/connections/test")
+def test_connection_only(req: ConnRequest) -> dict[str, Any]:
+    """Live-test a connection WITHOUT saving it (the 'Connect' button). Actually
+    opens the connection and runs SELECT 1, then returns the table list so the
+    user can browse/import from an unsaved (ephemeral) connection."""
+    conn = req.model_dump()
+    try:
+        connectors.test_connection(conn)
+    except connectors.ConnError as e:
+        raise HTTPException(400, f"Connection failed: {e}") from e
+    tables: list[dict[str, str]] = []
+    try:
+        tables = connectors.list_tables(conn)
+    except connectors.ConnError:
+        tables = []
+    return {"ok": True, "message": f"Connected to {conn.get('database')} — {len(tables)} tables visible.", "tables": tables}
+
+
+@app.post("/api/connections", response_model=ConnInfo)
+def create_connection(req: ConnRequest) -> ConnInfo:
+    conn = req.model_dump()
+    try:
+        connectors.test_connection(conn)
+    except connectors.ConnError as e:
+        raise HTTPException(400, f"Connection failed: {e}") from e
+    cid = uuid.uuid4().hex[:12]
+    CONNS[cid] = conn
+    save_conns(CONNS)
+    return _conn_public(cid, conn)
+
+
+@app.delete("/api/connections/{cid}")
+def delete_connection(cid: str) -> dict[str, bool]:
+    CONNS.pop(cid, None)
+    save_conns(CONNS)
+    return {"ok": True}
+
+
+@app.get("/api/connections/{cid}/tables")
+def connection_tables(cid: str) -> list[dict[str, str]]:
+    if cid not in CONNS:
+        raise HTTPException(404, "Unknown connection")
+    try:
+        return connectors.list_tables(CONNS[cid])
+    except connectors.ConnError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+class ImportRequest(BaseModel):
+    schema_name: str = ""
+    table: str = ""
+    query: str = ""
+    limit: int = 0
+
+
+def _import_conn(conn: dict, req: ImportRequest) -> DatasetInfo:
+    """Read a table/query from any connection dict (saved or ephemeral) into a
+    Velocity dataset. Does not persist the connection itself."""
+    try:
+        if req.query.strip():
+            arr = connectors.read_sql(conn, req.query)
+        else:
+            arr = connectors.read_table(conn, req.schema_name, req.table, req.limit)
+    except connectors.ConnError as e:
+        raise HTTPException(400, f"Import failed: {e}") from e
+
+    import pyarrow.parquet as pq
+
+    dsid = uuid.uuid4().hex[:12]
+    parquet = PARQUET_DIR / f"{dsid}.parquet"
+    pq.write_table(arr, str(parquet))
+    label = req.table or f"query-{dsid}"
+    c = con()
+    c.execute(f"CREATE OR REPLACE VIEW ds_{dsid} AS SELECT * FROM read_parquet('{parquet.as_posix()}')")
+    cols = _describe(c, f"ds_{dsid}")
+    rows = c.execute(f"SELECT count(*) FROM ds_{dsid}").fetchone()[0]
+    c.close()
+    name = f"{conn.get('name') or conn.get('database', 'db')} · {label}"
+    CATALOG[dsid] = {"name": name, "parquet": str(parquet), "rows": rows, "columns": cols}
+    save_catalog(CATALOG)
+    return DatasetInfo(id=dsid, name=name, rows=rows, columns=cols)
+
+
+@app.post("/api/connections/{cid}/import", response_model=DatasetInfo)
+def import_from_connection(cid: str, req: ImportRequest) -> DatasetInfo:
+    if cid not in CONNS:
+        raise HTTPException(404, "Unknown connection")
+    return _import_conn(CONNS[cid], req)
+
+
+class EphemeralImportRequest(ConnRequest):
+    schema_name: str = ""
+    table: str = ""
+    query: str = ""
+    limit: int = 0
+
+
+@app.post("/api/connections/import", response_model=DatasetInfo)
+def import_ephemeral(req: EphemeralImportRequest) -> DatasetInfo:
+    """Import from an UNSAVED connection (the 'Connect' path): the caller passes
+    the credentials each time; nothing is persisted to the connection list."""
+    conn = {k: getattr(req, k) for k in ("name", "type", "host", "port", "database", "user", "password")}
+    imp = ImportRequest(schema_name=req.schema_name, table=req.table, query=req.query, limit=req.limit)
+    return _import_conn(conn, imp)
+
+
+class DbWriteRequest(BaseModel):
+    workflow: dict
+    nodeId: str
+    anchor: str = "input"
+    connectionId: str
+    table: str
+    mode: str = "append"
+
+
+@app.post("/api/connections/{cid}/write")
+def write_to_connection(cid: str, req: DbWriteRequest) -> dict[str, Any]:
+    if cid not in CONNS:
+        raise HTTPException(404, "Unknown connection")
+    c = con()
+    register_views(c, _wf_ids(req.workflow))
+    register_makegroups(c, req.workflow)
+    try:
+        # the Output node passes through its single input
+        srcs = [e for e in req.workflow.get("edges", []) if e["target"] == req.nodeId]
+        if not srcs:
+            raise HTTPException(400, "Nothing connected to the Database Output tool.")
+        register_predictive(c, req.workflow, req.nodeId)
+        sql = compile_workflow(req.workflow, srcs[0]["source"], srcs[0]["sourceAnchor"], lambda s: view_name(s.replace("upload:", "")), probe=_make_probe(c))
+        arr = c.execute(f"SELECT * FROM ({sql}) _q").arrow()
+    except (CompileError, VelError) as e:
+        c.close()
+        raise HTTPException(400, str(e)) from e
+    finally:
+        c.close()
+    try:
+        n = connectors.write_table(CONNS[cid], req.table, arr, req.mode)
+    except connectors.ConnError as e:
+        raise HTTPException(400, f"Write failed: {e}") from e
+    return {"ok": True, "rows": n, "table": req.table}
+
+
+# ------------------------- connector EXPORTS (S3 / Delta write) ------------
+def _compile_input_sql(c: duckdb.DuckDBPyConnection, workflow: dict, node_id: str) -> str:
+    srcs = [e for e in workflow.get("edges", []) if e["target"] == node_id]
+    if not srcs:
+        raise HTTPException(400, "Nothing is connected to this output tool.")
+    return compile_workflow(workflow, srcs[0]["source"], srcs[0]["sourceAnchor"], lambda s: view_name(s.replace("upload:", "")), probe=_make_probe(c))
+
+
+class S3ExportRequest(BaseModel):
+    workflow: dict
+    nodeId: str
+    endpoint: str = "s3.amazonaws.com"
+    region: str = "us-east-1"
+    accessKey: str
+    secretKey: str
+    bucket: str
+    key: str
+    format: str = "parquet"
+    useSSL: bool = True
+
+
+@app.post("/api/export/s3")
+def export_s3(req: S3ExportRequest) -> dict[str, Any]:
+    c = con()
+    register_views(c, _wf_ids(req.workflow))
+    register_makegroups(c, req.workflow)
+    try:
+        register_predictive(c, req.workflow, req.nodeId)
+        sql = _compile_input_sql(c, req.workflow, req.nodeId)
+        c.execute("INSTALL httpfs; LOAD httpfs;")
+        c.execute(
+            f"CREATE OR REPLACE SECRET velocity_s3 (TYPE s3, KEY_ID '{req.accessKey}', SECRET '{req.secretKey}', "
+            f"REGION '{req.region}', ENDPOINT '{req.endpoint}', URL_STYLE 'path', USE_SSL {str(req.useSSL).lower()});"
+        )
+        fmt = "csv" if req.format == "csv" else "json" if req.format in ("json", "ndjson") else "parquet"
+        total = c.execute(f"SELECT count(*) FROM ({sql}) _q").fetchone()[0]
+        c.execute(f"COPY ({sql}) TO 's3://{req.bucket}/{req.key}' (FORMAT {fmt})")
+    except (CompileError, VelError) as e:
+        c.close()
+        raise HTTPException(400, str(e)) from e
+    except Exception as e:  # noqa: BLE001
+        c.close()
+        raise HTTPException(400, f"S3 write failed: {e}") from e
+    c.close()
+    return {"ok": True, "rows": total, "path": f"s3://{req.bucket}/{req.key}"}
+
+
+class DeltaExportRequest(BaseModel):
+    workflow: dict
+    nodeId: str
+    path: str
+    mode: str = "append"  # append | overwrite
+    accessKey: str = ""
+    secretKey: str = ""
+    endpoint: str = ""
+    region: str = "us-east-1"
+
+
+@app.post("/api/export/delta")
+def export_delta(req: DeltaExportRequest) -> dict[str, Any]:
+    from deltalake import write_deltalake
+
+    c = con()
+    register_views(c, _wf_ids(req.workflow))
+    register_makegroups(c, req.workflow)
+    try:
+        register_predictive(c, req.workflow, req.nodeId)
+        sql = _compile_input_sql(c, req.workflow, req.nodeId)
+        arr = c.execute(f"SELECT * FROM ({sql}) _q").arrow()
+    except (CompileError, VelError) as e:
+        c.close()
+        raise HTTPException(400, str(e)) from e
+    finally:
+        c.close()
+    storage: dict[str, str] = {}
+    if req.path.startswith("s3://") and req.accessKey:
+        storage = {
+            "AWS_ACCESS_KEY_ID": req.accessKey,
+            "AWS_SECRET_ACCESS_KEY": req.secretKey,
+            "AWS_REGION": req.region,
+            "AWS_ALLOW_HTTP": "true",
+        }
+        if req.endpoint:
+            storage["AWS_ENDPOINT_URL"] = f"http://{req.endpoint}"
+    try:
+        write_deltalake(req.path, arr, mode="overwrite" if req.mode == "overwrite" else "append",
+                        storage_options=storage or None)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, f"Delta write failed: {e}") from e
+    return {"ok": True, "rows": arr.num_rows, "path": req.path}
+
+
+# ------------------------- connector imports (S3/REST/Delta/Directory) -----
+def _register_parquet(name: str, parquet: Path) -> DatasetInfo:
+    dsid = uuid.uuid4().hex[:12]
+    final = PARQUET_DIR / f"{dsid}.parquet"
+    if parquet != final:
+        parquet.replace(final)
+    c = con()
+    c.execute(f"CREATE OR REPLACE VIEW ds_{dsid} AS SELECT * FROM read_parquet('{final.as_posix()}')")
+    cols = _describe(c, f"ds_{dsid}")
+    rows = c.execute(f"SELECT count(*) FROM ds_{dsid}").fetchone()[0]
+    c.close()
+    CATALOG[dsid] = {"name": name, "parquet": str(final), "rows": rows, "columns": cols}
+    save_catalog(CATALOG)
+    return DatasetInfo(id=dsid, name=name, rows=rows, columns=cols)
+
+
+def _reader_for(path: str) -> str:
+    p = path.lower()
+    if p.endswith((".parquet", ".pq")):
+        return "read_parquet"
+    if p.endswith((".json", ".ndjson", ".jsonl")):
+        return "read_json_auto"
+    return "read_csv_auto"
+
+
+class S3Request(BaseModel):
+    endpoint: str = "s3.amazonaws.com"
+    region: str = "us-east-1"
+    accessKey: str
+    secretKey: str
+    bucket: str
+    key: str
+    useSSL: bool = True
+
+
+@app.post("/api/import/s3", response_model=DatasetInfo)
+def import_s3(req: S3Request) -> DatasetInfo:
+    tmp = PARQUET_DIR / f"tmp_{uuid.uuid4().hex[:8]}.parquet"
+    c = con()
+    try:
+        c.execute("INSTALL httpfs; LOAD httpfs;")
+        c.execute(
+            f"CREATE OR REPLACE SECRET velocity_s3 (TYPE s3, KEY_ID '{req.accessKey}', SECRET '{req.secretKey}', "
+            f"REGION '{req.region}', ENDPOINT '{req.endpoint}', URL_STYLE 'path', USE_SSL {str(req.useSSL).lower()});"
+        )
+        reader = _reader_for(req.key)
+        c.execute(f"COPY (SELECT * FROM {reader}('s3://{req.bucket}/{req.key}')) TO '{tmp.as_posix()}' (FORMAT parquet)")
+    except Exception as e:  # noqa: BLE001
+        c.close()
+        raise HTTPException(400, f"S3 import failed: {e}") from e
+    c.close()
+    return _register_parquet(f"s3://{req.bucket}/{req.key}", tmp)
+
+
+class DeltaRequest(BaseModel):
+    path: str
+    accessKey: str = ""
+    secretKey: str = ""
+    endpoint: str = ""
+    region: str = "us-east-1"
+
+
+@app.post("/api/import/delta", response_model=DatasetInfo)
+def import_delta(req: DeltaRequest) -> DatasetInfo:
+    tmp = PARQUET_DIR / f"tmp_{uuid.uuid4().hex[:8]}.parquet"
+    c = con()
+    try:
+        c.execute("INSTALL delta; LOAD delta;")
+        if req.path.startswith("s3://") and req.accessKey:
+            c.execute("INSTALL httpfs; LOAD httpfs;")
+            c.execute(
+                f"CREATE OR REPLACE SECRET velocity_s3 (TYPE s3, KEY_ID '{req.accessKey}', SECRET '{req.secretKey}', "
+                f"REGION '{req.region}', ENDPOINT '{req.endpoint or 's3.amazonaws.com'}', URL_STYLE 'path');"
+            )
+        c.execute(f"COPY (SELECT * FROM delta_scan('{req.path}')) TO '{tmp.as_posix()}' (FORMAT parquet)")
+    except Exception as e:  # noqa: BLE001
+        c.close()
+        raise HTTPException(400, f"Delta import failed: {e}") from e
+    c.close()
+    return _register_parquet(f"delta:{req.path}", tmp)
+
+
+class RestRequest(BaseModel):
+    url: str
+    method: str = "GET"
+    headers: dict[str, str] = {}
+    body: str = ""
+    jsonPath: str = ""
+
+
+@app.post("/api/import/rest", response_model=DatasetInfo)
+def import_rest(req: RestRequest) -> DatasetInfo:
+    import urllib.request
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    try:
+        r = urllib.request.Request(
+            req.url,
+            data=req.body.encode() if req.body else None,
+            method=req.method.upper(),
+            headers=req.headers or {},
+        )
+        with urllib.request.urlopen(r, timeout=30) as resp:  # noqa: S310
+            text = resp.read().decode("utf-8", "ignore")
+        data = json.loads(text)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, f"REST fetch failed: {e}") from e
+
+    # navigate dot-path, then find the row array
+    node = data
+    for part in [p for p in req.jsonPath.split(".") if p]:
+        node = node.get(part) if isinstance(node, dict) else None
+    if isinstance(node, dict):
+        arr_node = next((v for v in node.values() if isinstance(v, list)), [node])
+    elif isinstance(node, list):
+        arr_node = node
+    else:
+        arr_node = [{"value": node}]
+    rows = [x if isinstance(x, dict) else {"value": x} for x in arr_node]
+    keys: list[str] = []
+    for rrow in rows:
+        for k in rrow:
+            if k not in keys:
+                keys.append(k)
+    norm = [{k: (rrow.get(k) if not isinstance(rrow.get(k), (dict, list)) else json.dumps(rrow.get(k))) for k in keys} for rrow in rows]
+    tbl = pa.Table.from_pylist(norm) if norm else pa.table({})
+    tmp = PARQUET_DIR / f"tmp_{uuid.uuid4().hex[:8]}.parquet"
+    pq.write_table(tbl, str(tmp))
+    return _register_parquet(f"REST {req.url}", tmp)
+
+
+class DirRequest(BaseModel):
+    path: str = "/data"
+    pattern: str = "*"
+    recursive: bool = False
+
+
+@app.post("/api/import/directory", response_model=DatasetInfo)
+def import_directory(req: DirRequest) -> DatasetInfo:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from datetime import datetime, timezone
+
+    base = Path(req.path)
+    if not base.exists():
+        raise HTTPException(400, f"Path not accessible from engine: {req.path}")
+    files = base.rglob(req.pattern) if req.recursive else base.glob(req.pattern)
+    rows = []
+    for f in files:
+        if not f.is_file():
+            continue
+        st = f.stat()
+        rows.append({
+            "FullPath": str(f), "Directory": str(f.parent), "FileName": f.name,
+            "Size": st.st_size,
+            "LastWriteTime": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(),
+        })
+    tbl = pa.Table.from_pylist(rows) if rows else pa.table({"FullPath": pa.array([], pa.string())})
+    tmp = PARQUET_DIR / f"tmp_{uuid.uuid4().hex[:8]}.parquet"
+    pq.write_table(tbl, str(tmp))
+    return _register_parquet(f"dir:{req.path}", tmp)
+
+
+class RunRequest(BaseModel):
+    workflow: dict
+    nodeId: str
+    anchor: str = "output"
+    offset: int = 0
+    limit: int = 200
+
+
+@app.post("/api/run")
+def run(req: RunRequest) -> dict[str, Any]:
+    c = con()
+    register_views(c, _wf_ids(req.workflow))
+    register_makegroups(c, req.workflow)
+    try:
+        register_indb(c, req.workflow, req.nodeId)
+        register_predictive(c, req.workflow, req.nodeId)
+        sql = compile_workflow(req.workflow, req.nodeId, req.anchor, lambda s: view_name(s.replace("upload:", "")), probe=_make_probe(c))
+    except (CompileError, VelError) as e:
+        c.close()
+        raise HTTPException(400, str(e)) from e
+    try:
+        total = c.execute(f"SELECT count(*) FROM ({sql}) _q").fetchone()[0]
+        arr = c.execute(f"SELECT * FROM ({sql}) _q LIMIT {int(req.limit)} OFFSET {int(req.offset)}").arrow()
+    except Exception as e:  # noqa: BLE001
+        c.close()
+        raise HTTPException(400, f"Query error: {e}\nSQL: {sql}") from e
+    c.close()
+    payload = _arrow_to_payload(arr, total)
+    payload["sql"] = sql
+    return payload
+
+
+class InDbWriteRequest(BaseModel):
+    workflow: dict
+    nodeId: str
+    table: str = ""
+    mode: str = "create"  # create | replace
+
+
+@app.post("/api/indb/write")
+def indb_write(req: InDbWriteRequest) -> dict[str, Any]:
+    """In-DB Write: CREATE TABLE ... AS <composed remote SQL> — executes entirely
+    on the remote database, no data crosses the wire."""
+    nodes = {n["id"]: n for n in req.workflow.get("nodes", [])}
+    node = nodes.get(req.nodeId)
+    if not node or node.get("toolId") != "velocity.indb.write":
+        raise HTTPException(400, "Not an In-DB Write node.")
+    table = (req.table or (node.get("config") or {}).get("table") or "").strip()
+    if not table:
+        raise HTTPException(400, "Set a target table name.")
+    c = con()
+    register_views(c, _wf_ids(req.workflow))
+    try:
+        register_makegroups(c, req.workflow)
+        sql, cid = _indb_compose(req.nodeId, nodes, req.workflow.get("edges", []),
+                                 {"c": c, "workflow": req.workflow})
+    except (CompileError, VelError) as e:
+        raise HTTPException(400, str(e)) from e
+    finally:
+        c.close()
+    conn = CONNS.get(cid)
+    if not conn:
+        raise HTTPException(400, "Unknown connection for the In-DB chain.")
+    parts = table.split(".")
+    ident = ".".join(connectors.quote_ident(conn, p) for p in parts)
+    if req.mode == "append":
+        stmts = [f"INSERT INTO {ident} {sql}"]
+    elif req.mode == "replace":
+        stmts = [f"DROP TABLE IF EXISTS {ident}", f"CREATE TABLE {ident} AS {sql}"]
+    else:  # create (fails if exists — Alteryx 'Create New Table' semantics)
+        stmts = [f"CREATE TABLE {ident} AS {sql}"]
+    try:
+        connectors.exec_sql(conn, stmts)
+        cnt = connectors.read_sql(conn, f"SELECT count(*) AS n FROM {ident}").to_pylist()[0]["n"]
+    except connectors.ConnError as e:
+        raise HTTPException(400, f"In-DB write failed: {e}") from e
+    return {"ok": True, "table": table, "rows": int(cnt)}
+
+
+class RenderRequest(BaseModel):
+    workflow: dict
+    nodeId: str
+    title: str = ""
+    groupBy: str = ""      # field -> one document per group (Alteryx 'separate reports')
+    format: str = "json"   # json | zip | pdf  (grouped pdf -> zip of PDFs)
+
+
+def _report_exec(c: duckdb.DuckDBPyConnection, workflow: dict,
+                 gfield: "str | None" = None, gval: "str | None" = None):
+    """exec_sql closure for the report builder: compile a node and fetch rows.
+    With (gfield, gval) every fetch is filtered to that group — the mechanism
+    behind Alteryx's 'Group Data Into Separate Reports' — applied only when the
+    node actually exposes the column."""
+    def exec_sql(nid: str, anchor: str, limit: int):
+        sql = compile_workflow(workflow, nid, anchor, lambda s: view_name(s.replace("upload:", "")), probe=_make_probe(c))
+        if gfield:
+            try:
+                cols0 = [f.name for f in c.execute(f"SELECT * FROM ({sql}) _g LIMIT 0").arrow().schema]
+            except Exception:  # noqa: BLE001
+                cols0 = []
+            if gfield in cols0:
+                qf = '"' + gfield.replace('"', '""') + '"'
+                if gval is None:
+                    sql = f"SELECT * FROM ({sql}) _g WHERE {qf} IS NULL"
+                else:
+                    lit = str(gval).replace("'", "''")
+                    sql = f"SELECT * FROM ({sql}) _g WHERE CAST({qf} AS VARCHAR) = '{lit}'"
+        arr = c.execute(f"SELECT * FROM ({sql}) _q LIMIT {int(limit)}").arrow()
+        cols = [f.name for f in arr.schema]
+        data = {f.name: arr.column(i).to_pylist() for i, f in enumerate(arr.schema)}
+        rows = [{k: _jsonable(data[k][r]) for k in cols} for r in range(arr.num_rows)]
+        return cols, rows
+    return exec_sql
+
+
+def _report_groups(c: duckdb.DuckDBPyConnection, workflow: dict, node_id: str,
+                   gfield: str, cap: int = 500) -> list:
+    """Distinct group values across every data-bearing node in the report chain."""
+    from . import report
+    qf = '"' + gfield.replace('"', '""') + '"'
+    vals: list = []
+    seen: set = set()
+    found_col = False
+    for nid, anchor in report.data_nodes(node_id, workflow):
+        try:
+            sql = compile_workflow(workflow, nid, anchor, lambda s: view_name(s.replace("upload:", "")), probe=_make_probe(c))
+            cols0 = [f.name for f in c.execute(f"SELECT * FROM ({sql}) _g LIMIT 0").arrow().schema]
+            if gfield not in cols0:
+                continue
+            found_col = True
+            rows = c.execute(
+                f"SELECT DISTINCT CAST({qf} AS VARCHAR) AS v FROM ({sql}) _g ORDER BY 1 NULLS LAST LIMIT {cap + 1}"
+            ).fetchall()
+        except (CompileError, VelError):
+            continue
+        for (v,) in rows:
+            key = "\x00null" if v is None else v
+            if key not in seen:
+                seen.add(key)
+                vals.append(v)
+    if not found_col:
+        raise HTTPException(400, f"No data in this report exposes the group column '{gfield}'.")
+    if len(vals) > cap:
+        raise HTTPException(400, f"Too many groups for '{gfield}' (over {cap}). Group by a coarser field.")
+    return vals
+
+
+def _group_context(c: duckdb.DuckDBPyConnection, workflow: dict, node_id: str,
+                   gfield: str, gval: "str | None") -> dict:
+    """First record of the group from the first data node that carries the group
+    column — the substitution context for subject lines and To addresses."""
+    from . import report
+    ex = _report_exec(c, workflow, gfield, gval)
+    for nid, anchor in report.data_nodes(node_id, workflow):
+        try:
+            cols, rows = ex(nid, anchor, 1)
+        except (CompileError, VelError):
+            continue
+        if rows and gfield in cols:
+            return rows[0]
+    return {}
+
+
+def _safe_filename(name: str, ext: str) -> str:
+    base = re.sub(r"[^\w\-. ()]", "_", str(name)).strip() or "report"
+    return f"{base[:90]}.{ext}"
+
+
+def _html_to_pdf(html_doc: str) -> "bytes | None":
+    """HTML -> PDF. WeasyPrint first (renders our inline-SVG charts properly);
+    xhtml2pdf as fallback (tables/text only — SVG is silently dropped there);
+    None -> caller falls back to attaching HTML."""
+    try:
+        from weasyprint import HTML
+        pdf = HTML(string=html_doc).write_pdf()
+        if pdf and pdf.startswith(b"%PDF"):
+            return pdf
+    except Exception:  # noqa: BLE001 - not installed / render fault -> fallback
+        pass
+    try:
+        import io
+        from xhtml2pdf import pisa
+        buf = io.BytesIO()
+        result = pisa.CreatePDF(html_doc, dest=buf, encoding="utf-8")
+        if result.err or not buf.getvalue().startswith(b"%PDF"):
+            return None
+        return buf.getvalue()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+@app.post("/api/render")
+def render_report(req: RenderRequest):
+    """Compose the reporting chain into a self-contained HTML document
+    (browser-downloadable; print-to-PDF ready). Charts render as inline SVG.
+    groupBy -> Alteryx 'Group Data Into Separate Reports': one document per
+    group value, returned as a list (format=json) or a zip (format=zip)."""
+    from . import report
+
+    nodes = {n["id"]: n for n in req.workflow.get("nodes", [])}
+    node_cfg = (nodes.get(req.nodeId) or {}).get("config") or {}
+    gby = (req.groupBy or node_cfg.get("groupBy") or "").strip()
+
+    c = con()
+    register_views(c, _wf_ids(req.workflow))
+    try:
+        register_makegroups(c, req.workflow)
+        register_indb(c, req.workflow, req.nodeId)
+        register_predictive(c, req.workflow, req.nodeId)
+        if not gby:
+            html_doc = report.render_document(req.nodeId, req.workflow, _report_exec(c, req.workflow), req.title)
+        else:
+            groups = _report_groups(c, req.workflow, req.nodeId, gby)
+            docs = []
+            for gv in groups:
+                label = "(null)" if gv is None else str(gv)
+                title = f"{req.title or 'Velocity Report'} — {label}"
+                html_g = report.render_document(
+                    req.nodeId, req.workflow, _report_exec(c, req.workflow, gby, gv), title)
+                docs.append({"group": label, "name": _safe_filename(label, "html"), "html": html_g})
+    except (CompileError, VelError) as e:
+        raise HTTPException(400, str(e)) from e
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, f"Render failed: {e}") from e
+    finally:
+        c.close()
+    from fastapi.responses import Response
+
+    if not gby:
+        if req.format == "pdf":
+            pdf = _html_to_pdf(html_doc)
+            if pdf is None:
+                raise HTTPException(400, "PDF engine unavailable — download HTML and print to PDF instead.")
+            fname = _safe_filename(req.title or "report", "pdf")
+            return Response(content=pdf, media_type="application/pdf",
+                            headers={"Content-Disposition": f'attachment; filename="{fname}"'})
+        return {"html": html_doc, "title": req.title or "Velocity Report"}
+
+    if req.format in ("zip", "pdf"):
+        import io
+        import zipfile
+        as_pdf = req.format == "pdf"
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            used: set[str] = set()
+            for d in docs:
+                ext = "pdf" if as_pdf else "html"
+                nm = d["name"].rsplit(".", 1)[0] + f".{ext}"
+                k = 2
+                while nm in used:
+                    nm = d["name"].rsplit(".", 1)[0] + f"_{k}.{ext}"
+                    k += 1
+                used.add(nm)
+                if as_pdf:
+                    pdf = _html_to_pdf(d["html"])
+                    if pdf is None:  # engine down: ship HTML rather than nothing
+                        nm = nm.rsplit(".", 1)[0] + ".html"
+                        z.writestr(nm, d["html"])
+                    else:
+                        z.writestr(nm, pdf)
+                else:
+                    z.writestr(nm, d["html"])
+        fname = _safe_filename(req.title or "velocity-reports", "zip")
+        return Response(content=buf.getvalue(), media_type="application/zip",
+                        headers={"Content-Disposition": f'attachment; filename="{fname}"'})
+    return {"documents": [{"group": d["group"], "name": d["name"], "html": d["html"]} for d in docs],
+            "title": req.title or "Velocity Report", "groupBy": gby}
+
+
+@app.post("/api/chart")
+def chart_svg(req: RenderRequest) -> dict[str, Any]:
+    """Render a Chart node to SVG using the SAME engine as reports — the preview
+    is guaranteed to match the rendered document."""
+    from .charts import svg_chart
+
+    nodes = {n["id"]: n for n in req.workflow.get("nodes", [])}
+    node = nodes.get(req.nodeId)
+    CHARTABLE = {"velocity.chart", "velocity.scatterplot"}
+    if not node or node.get("toolId") not in CHARTABLE:
+        raise HTTPException(400, "Not a chartable node.")
+    cfg = node.get("config", {}) or {}
+    if node["toolId"] == "velocity.scatterplot":
+        cfg = {"type": "scatter", "x": cfg.get("x"), "y": cfg.get("y")}
+    ins = [e for e in req.workflow.get("edges", []) if e["target"] == req.nodeId and e["targetAnchor"] == "input"]
+    if not ins:
+        raise HTTPException(400, "Chart has no input.")
+    c = con()
+    register_views(c, _wf_ids(req.workflow))
+    try:
+        register_makegroups(c, req.workflow)
+        register_indb(c, req.workflow, req.nodeId)
+        register_predictive(c, req.workflow, req.nodeId)
+        cols, rows = _report_exec(c, req.workflow)(ins[0]["source"], ins[0]["sourceAnchor"], 5000)
+    except (CompileError, VelError) as e:
+        raise HTTPException(400, str(e)) from e
+    finally:
+        c.close()
+    x = cfg.get("x") or (cols[0] if cols else "")
+    y = cfg.get("y") or (cols[1] if len(cols) > 1 else "")
+    return {"svg": svg_chart({**cfg, "x": str(x), "y": str(y)}, rows), "points": len(rows)}
+
+
+class EmailRequest(BaseModel):
+    workflow: dict
+    nodeId: str
+    # optional overrides; defaults come from the node's config
+    to: str = ""
+    subject: str = ""
+    dryRun: bool = False  # compose + report recipients WITHOUT sending
+
+
+@app.post("/api/report/email")
+def email_report(req: EmailRequest) -> dict[str, Any]:
+    """Email tool: render this node's report chain and send it via SMTP.
+    SMTP settings live on the node config (smtpHost/smtpPort/smtpUser/smtpPass/
+    fromAddr/encryption) — Alteryx-style 'runs as the last tool'."""
+    import smtplib
+    from email.mime.multipart import MIMEMultipart
+    from email.mime.text import MIMEText
+    from . import report
+
+    from email.mime.application import MIMEApplication
+
+    nodes = {n["id"]: n for n in req.workflow.get("nodes", [])}
+    node = nodes.get(req.nodeId)
+    if not node or node.get("toolId") != "velocity.emailsend":
+        raise HTTPException(400, "Not an Email tool node.")
+    cfg = node.get("config", {}) or {}
+    mode = (cfg.get("mode") or "single").lower()
+    gby = (cfg.get("groupBy") or "").strip()
+    to_field = (cfg.get("toField") or "").strip()
+    subject_tpl = (req.subject or cfg.get("subject") or "Velocity Report").strip()
+    attach_report = bool(cfg.get("attachReport", mode == "pergroup"))
+    attach_fmt = (cfg.get("attachFormat") or "html").lower()
+    attach_tpl = (cfg.get("attachName") or "").strip()
+    cap = min(max(int(cfg.get("cap", 200) or 200), 1), 1000)
+    host = connectors._resolve_host((cfg.get("smtpHost") or "").strip())  # localhost -> host in Docker
+    if not host and not req.dryRun:
+        raise HTTPException(400, "Set the SMTP server (smtpHost) on the Email tool.")
+    port = int(cfg.get("smtpPort") or 25)
+    user = (cfg.get("smtpUser") or "").strip()
+    pw = cfg.get("smtpPass") or ""
+    sender = (cfg.get("fromAddr") or user or "velocity@ddecor.local").strip()
+    enc = (cfg.get("encryption") or "none").lower()
+    addr_re = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+    # ---- compose every message (per group, or one) BEFORE touching SMTP ----
+    outbox: list[dict] = []   # {group, to, subject, html, attach_name, attach_bytes, attach_type}
+    skipped: list[dict] = []
+    c = con()
+    register_views(c, _wf_ids(req.workflow))
+    try:
+        register_makegroups(c, req.workflow)
+        register_indb(c, req.workflow, req.nodeId)
+        register_predictive(c, req.workflow, req.nodeId)
+        if mode == "pergroup":
+            if not gby:
+                raise HTTPException(400, "Per-group email: set the Group by field.")
+            if not to_field:
+                raise HTTPException(400, "Per-group email: set the To field (column holding each recipient's address).")
+            groups = _report_groups(c, req.workflow, req.nodeId, gby, cap=1000)
+            if len(groups) > cap:
+                raise HTTPException(400, f"{len(groups)} groups exceeds the send cap ({cap}). Raise 'cap' on the Email tool if intended.")
+            for gv in groups:
+                label = "(null)" if gv is None else str(gv)
+                ctx = _group_context(c, req.workflow, req.nodeId, gby, gv)
+                to = str(ctx.get(to_field) or "").strip()
+                if not addr_re.match(to):
+                    skipped.append({"group": label, "reason": f"invalid or missing address in '{to_field}': {to!r}"})
+                    continue
+                subject = report.substitute(subject_tpl, ctx)
+                html_doc = report.render_document(
+                    req.nodeId, req.workflow, _report_exec(c, req.workflow, gby, gv), subject)
+                item = {"group": label, "to": to, "subject": subject, "html": html_doc,
+                        "attach_name": "", "attach_bytes": b"", "attach_type": ""}
+                if attach_report:
+                    base = report.substitute(attach_tpl, ctx).strip() if attach_tpl else label
+                    if attach_fmt == "pdf":
+                        pdf = _html_to_pdf(html_doc)
+                        if pdf:
+                            item.update(attach_name=_safe_filename(base, "pdf"),
+                                        attach_bytes=pdf, attach_type="pdf")
+                    if not item["attach_bytes"]:  # pdf unavailable -> self-contained HTML
+                        item.update(attach_name=_safe_filename(base, "html"),
+                                    attach_bytes=html_doc.encode("utf-8"), attach_type="html")
+                outbox.append(item)
+        else:
+            to = (req.to or cfg.get("to") or "").strip()
+            if not to:
+                raise HTTPException(400, "Set a To address.")
+            html_doc = report.render_document(req.nodeId, req.workflow, _report_exec(c, req.workflow), subject_tpl)
+            item = {"group": "", "to": to, "subject": subject_tpl, "html": html_doc,
+                    "attach_name": "", "attach_bytes": b"", "attach_type": ""}
+            if attach_report:
+                base = attach_tpl or (req.subject or "report")
+                if attach_fmt == "pdf":
+                    pdf = _html_to_pdf(html_doc)
+                    if pdf:
+                        item.update(attach_name=_safe_filename(base, "pdf"), attach_bytes=pdf, attach_type="pdf")
+                if not item["attach_bytes"]:
+                    item.update(attach_name=_safe_filename(base, "html"),
+                                attach_bytes=html_doc.encode("utf-8"), attach_type="html")
+            outbox.append(item)
+    except (CompileError, VelError) as e:
+        raise HTTPException(400, str(e)) from e
+    finally:
+        c.close()
+
+    if req.dryRun:
+        return {"ok": True, "dryRun": True, "wouldSend": len(outbox),
+                "recipients": [{"group": m["group"], "to": m["to"], "subject": m["subject"],
+                                "attachment": m["attach_name"]} for m in outbox],
+                "skipped": skipped}
+
+    # ---- one SMTP session for the whole batch ----
+    sent: list[dict] = []
+    errors: list[dict] = []
+    try:
+        if enc in ("ssl", "ssl/tls"):
+            smtp = smtplib.SMTP_SSL(host, port, timeout=30)
+        else:
+            smtp = smtplib.SMTP(host, port, timeout=30)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, f"SMTP connection failed: {e}") from e
+    try:
+        if enc == "starttls":
+            smtp.starttls()
+        if user:
+            smtp.login(user, pw)
+        for m in outbox:
+            msg = MIMEMultipart("mixed")
+            msg["Subject"], msg["From"], msg["To"] = m["subject"], sender, m["to"]
+            alt = MIMEMultipart("alternative")
+            alt.attach(MIMEText("This report is best viewed in an HTML-capable client.", "plain"))
+            alt.attach(MIMEText(m["html"], "html"))
+            msg.attach(alt)
+            if m["attach_bytes"]:
+                part = MIMEApplication(m["attach_bytes"],
+                                       _subtype="pdf" if m["attach_type"] == "pdf" else "octet-stream")
+                part.add_header("Content-Disposition", "attachment", filename=m["attach_name"])
+                msg.attach(part)
+            try:
+                smtp.sendmail(sender, [a.strip() for a in m["to"].split(",") if a.strip()], msg.as_string())
+                sent.append({"group": m["group"], "to": m["to"], "subject": m["subject"]})
+            except Exception as e:  # noqa: BLE001 - keep sending the rest of the batch
+                errors.append({"group": m["group"], "to": m["to"], "error": str(e)[:200]})
+    finally:
+        try:
+            smtp.quit()
+        except Exception:  # noqa: BLE001
+            pass
+    return {"ok": not errors, "sent": len(sent), "recipients": sent,
+            "skipped": skipped, "errors": errors}
+
+
+@app.post("/api/schema")
+def schema_only(req: RunRequest) -> dict[str, Any]:
+    """Fast schema-only fetch for column pickers: compile the node and read its
+    output columns via LIMIT 0 — NO count(*) and NO data scan, so dropdowns load
+    instantly and never contend on the DB lock the way a full run does."""
+    c = con()
+    register_views(c, _wf_ids(req.workflow))
+    schema: list[dict[str, str]] = []
+    try:
+        register_makegroups(c, req.workflow)
+        register_indb(c, req.workflow, req.nodeId, schema_only=True)
+        register_predictive(c, req.workflow, req.nodeId)
+        sql = compile_workflow(req.workflow, req.nodeId, req.anchor, lambda s: view_name(s.replace("upload:", "")), probe=_make_probe(c))
+        arr = c.execute(f"SELECT * FROM ({sql}) _q LIMIT 0").arrow()
+        schema = [{"name": f.name, "type": _simple_type(str(f.type))} for f in arr.schema]
+    except Exception:  # noqa: BLE001 - incomplete/invalid upstream -> empty schema, not an error
+        schema = []
+    finally:
+        c.close()
+    return {"schema": schema}
+
+
+class QueryRequest(BaseModel):
+    sql: str
+    limit: int = 200
+    offset: int = 0
+
+
+@app.post("/api/query")
+def query(req: QueryRequest) -> dict[str, Any]:
+    c = con()
+    register_views(c)
+    try:
+        arr = c.execute(f"SELECT * FROM ({req.sql}) _q LIMIT {int(req.limit)} OFFSET {int(req.offset)}").arrow()
+    except Exception as e:  # noqa: BLE001
+        c.close()
+        raise HTTPException(400, str(e)) from e
+    c.close()
+    return _arrow_to_payload(arr, arr.num_rows)
+
+
+@app.post("/api/profile")
+def profile(req: RunRequest) -> dict[str, Any]:
+    """Per-column stats computed over the ENTIRE result (not a preview sample):
+    real distinct/unique counts, null/empty counts, min/max/mean, top values,
+    and a numeric histogram."""
+    c = con()
+    register_views(c, _wf_ids(req.workflow))
+    register_makegroups(c, req.workflow)
+    try:
+        register_indb(c, req.workflow, req.nodeId)
+        register_predictive(c, req.workflow, req.nodeId)
+        sql = compile_workflow(req.workflow, req.nodeId, req.anchor, lambda s: view_name(s.replace("upload:", "")), probe=_make_probe(c))
+    except (CompileError, VelError) as e:
+        c.close()
+        raise HTTPException(400, str(e)) from e
+    try:
+        c.execute(f"CREATE OR REPLACE TEMP TABLE __prof AS SELECT * FROM ({sql}) _q")
+        # DESCRIBE gives proper DuckDB SQL type names (BIGINT/DOUBLE/DATE/…);
+        # cursor.description type codes do NOT and would misclassify every column.
+        desc = c.execute("DESCRIBE __prof").fetchall()
+        total = c.execute("SELECT count(*) FROM __prof").fetchone()[0]
+        out: list[dict[str, Any]] = []
+        for d in desc:
+            name, coltype = d[0], str(d[1])
+            qn = '"' + name.replace('"', '""') + '"'
+            simple = _simple_type(coltype)
+            numeric = simple in ("int", "float")
+            extra = f", min({qn}), max({qn}), avg(TRY_CAST({qn} AS DOUBLE))" if numeric else ""
+            row = c.execute(
+                f"SELECT count({qn}), count(DISTINCT {qn}), "
+                f"count(*) FILTER (WHERE {qn} IS NOT NULL AND trim(CAST({qn} AS VARCHAR)) = ''){extra} "
+                f"FROM __prof"
+            ).fetchone()
+            nn, distinct, empties = row[0], row[1], row[2]
+            mn = mx = mean = None
+            if numeric:
+                mn, mx, mean = row[3], row[4], row[5]
+            top = c.execute(
+                f"SELECT CAST({qn} AS VARCHAR), count(*) FROM __prof "
+                f"WHERE {qn} IS NOT NULL GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 5"
+            ).fetchall()
+            hist: list[int] = []
+            if numeric and mn is not None and mx is not None and float(mx) > float(mn):
+                bins, lo, span = 16, float(mn), float(mx) - float(mn)
+                hrows = c.execute(
+                    f"SELECT least({bins - 1}, greatest(0, floor((TRY_CAST({qn} AS DOUBLE) - {lo}) / {span} * {bins})))::INT, count(*) "
+                    f"FROM __prof WHERE {qn} IS NOT NULL GROUP BY 1"
+                ).fetchall()
+                hist = [0] * bins
+                for b, ct in hrows:
+                    if b is not None:
+                        hist[int(b)] = ct
+            out.append({
+                "name": name, "type": simple, "count": total, "nonNull": nn,
+                "nulls": total - nn, "empties": empties, "distinct": distinct,
+                "min": float(mn) if mn is not None else None,
+                "max": float(mx) if mx is not None else None,
+                "mean": float(mean) if mean is not None else None,
+                "top": [{"value": v if v is not None else "", "count": ct} for v, ct in top],
+                "hist": hist,
+            })
+        c.execute("DROP TABLE IF EXISTS __prof")
+        return {"total": total, "columns": out}
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, f"Profile error: {e}") from e
+    finally:
+        c.close()
+
+
+def _arrow_to_payload(arr, total: int) -> dict[str, Any]:
+    schema = [{"name": f.name, "type": _simple_type(str(f.type))} for f in arr.schema]
+    cols = {f.name: arr.column(i).to_pylist() for i, f in enumerate(arr.schema)}
+    n = arr.num_rows
+    rows = [{f["name"]: _jsonable(cols[f["name"]][r]) for f in schema} for r in range(n)]
+    return {"schema": schema, "rows": rows, "total": total}
+
+
+def _jsonable(v: Any) -> Any:
+    if v is None:
+        return None
+    if isinstance(v, bool) or isinstance(v, (int, float, str)):
+        return v
+    import decimal
+    if isinstance(v, decimal.Decimal):
+        # DuckDB HUGEINT (e.g. sum of ints) / DECIMAL arrive as Decimal — keep numeric,
+        # not stringified. Integral -> int, else float.
+        return int(v) if v == v.to_integral_value() else float(v)
+    return str(v)

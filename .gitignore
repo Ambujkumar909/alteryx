@@ -1,0 +1,25 @@
+# ---- secrets: never commit ----
+backend/scripts/pg.env
+*.env
+!*.env.example
+
+# ---- local data (user datasets, parquet cache, uploads, models) ----
+backend/app/data/
+datasets/
+.bench/
+*.duckdb
+
+# ---- dependencies / build output ----
+backend/.venv/
+frontend/node_modules/
+frontend/dist/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# ---- OS / editor noise ----
+.DS_Store
+Thumbs.db
+*.log
+Screenshot*.png
+image.png

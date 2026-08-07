@@ -1,0 +1,563 @@
+/* ========== VELOCITY LOGIN — two-panel, seamless (no divider), theme-aware ========== */
+
+.v-login {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-modal);
+  display: grid;
+  grid-template-columns: 1.05fr 0.95fr;
+  background: var(--v-bg-void);
+  color: var(--v-text);
+  font-family: var(--font-ui);
+  overflow: auto;
+  animation: v-fade 320ms var(--ease-out);
+}
+
+/* one continuous, full-bleed background behind BOTH panels → no seam */
+.v-login-bg {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+}
+:root[data-theme='dark'] .v-login-bg {
+  background:
+    radial-gradient(720px 600px at 16% 14%, rgba(124, 58, 237, 0.32), transparent 60%),
+    radial-gradient(820px 680px at 78% 92%, rgba(217, 70, 239, 0.2), transparent 62%),
+    radial-gradient(600px 520px at 92% 6%, rgba(56, 189, 248, 0.1), transparent 60%),
+    linear-gradient(150deg, #0b0816, #07050e 62%);
+}
+:root[data-theme='light'] .v-login-bg {
+  background:
+    radial-gradient(720px 600px at 16% 14%, rgba(124, 58, 237, 0.12), transparent 60%),
+    radial-gradient(820px 680px at 78% 92%, rgba(217, 70, 239, 0.08), transparent 62%),
+    linear-gradient(150deg, #ffffff, #f3f2fb 62%);
+}
+/* soft décor ring motif, low-right — purely atmospheric */
+.v-login-bg::after {
+  content: '';
+  position: absolute;
+  right: -180px;
+  bottom: -220px;
+  width: 620px;
+  height: 620px;
+  border-radius: 50%;
+  border: 1px solid color-mix(in srgb, var(--v-brand) 16%, transparent);
+  box-shadow:
+    0 0 0 60px color-mix(in srgb, var(--v-brand) 5%, transparent),
+    0 0 0 130px color-mix(in srgb, var(--v-brand) 3.5%, transparent),
+    0 0 0 210px color-mix(in srgb, var(--v-brand-cyan) 3%, transparent);
+}
+
+/* floating theme toggle */
+.v-login-theme {
+  position: fixed;
+  top: 18px;
+  right: 20px;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 34px;
+  padding: 0 14px 0 12px;
+  border-radius: var(--r-pill);
+  font-size: var(--fs-12);
+  font-weight: 500;
+  color: var(--v-text-dim);
+  background: color-mix(in srgb, var(--v-bg-elevated) 62%, transparent);
+  border: 1px solid var(--v-line);
+  backdrop-filter: blur(10px);
+  transition: color var(--dur-fast), border-color var(--dur-fast);
+}
+.v-login-theme:hover {
+  color: var(--v-text);
+  border-color: var(--v-line-strong);
+}
+
+/* ---------------- brand / story panel (transparent, no border) ---------------- */
+.v-login-brand {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  padding: clamp(26px, 3.4vw, 52px);
+  overflow: hidden;
+}
+.v-login-brandtop {
+  position: relative;
+  z-index: 1;
+}
+.v-login-logo {
+  height: clamp(64px, 9vh, 92px);
+  width: auto;
+  max-width: 320px;
+  object-fit: contain;
+  object-position: left center;
+  background: none;
+}
+:root[data-theme='dark'] .v-login-logo {
+  filter: invert(1) brightness(2.4);
+}
+
+.v-login-hero {
+  position: relative;
+  z-index: 1;
+  margin: auto 0;
+  padding: 28px 0;
+  max-width: 540px;
+}
+.v-login-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 1.8px;
+  text-transform: uppercase;
+  color: var(--v-brand-hi);
+  margin-bottom: 20px;
+}
+.v-login-eyebrow::before {
+  content: '';
+  width: 22px;
+  height: 1px;
+  background: var(--v-brand);
+}
+.v-login-hero h1 {
+  font-family: var(--font-display);
+  font-weight: 560;
+  font-size: clamp(34px, 4.4vw, 58px);
+  line-height: 1.0;
+  letter-spacing: -0.02em;
+  margin: 0 0 20px;
+  color: var(--v-text);
+}
+.v-login-hero h1 em {
+  font-style: italic;
+  font-weight: 500;
+  background: var(--v-gradient-vivid);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+.v-login-lede {
+  font-size: 15px;
+  line-height: 1.62;
+  color: var(--v-text-dim);
+  max-width: 470px;
+  margin: 0 0 30px;
+}
+.v-login-features {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 15px;
+}
+.v-login-features li {
+  display: flex;
+  gap: 14px;
+  align-items: flex-start;
+}
+.v-login-feat-ico {
+  flex-shrink: 0;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  color: var(--v-brand-hi);
+  background: color-mix(in srgb, var(--v-brand) 14%, var(--v-bg-elevated));
+  border: 1px solid color-mix(in srgb, var(--v-brand) 28%, var(--v-line));
+  box-shadow: 0 0 18px color-mix(in srgb, var(--v-brand) calc(var(--glow-tile) * 40%), transparent);
+}
+.v-login-features b {
+  display: block;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--v-text);
+  margin-bottom: 2px;
+}
+.v-login-features span {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--v-text-muted);
+}
+.v-login-brandfoot {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.v-login-tag {
+  font-family: var(--font-display);
+  font-style: italic;
+  font-size: 21px;
+  color: var(--v-text-dim);
+}
+.v-login-sec {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--v-text-muted);
+}
+.v-login-sec svg {
+  color: var(--v-ok);
+}
+
+/* ---------------- auth card panel (transparent wrapper, floating card) ---------------- */
+.v-login-formwrap {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: safe center;
+  padding: clamp(18px, 3vh, 40px) clamp(20px, 3vw, 48px);
+  gap: 14px;
+  overflow-y: auto;
+}
+.v-login-card {
+  width: 100%;
+  max-width: 400px;
+  background: var(--panel-grad);
+  border: 1px solid var(--v-line-strong);
+  border-radius: 18px;
+  padding: 24px 26px;
+  box-shadow: var(--sh-3), 0 0 80px -32px var(--v-brand-glow);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  animation: v-rise 360ms var(--ease-out);
+}
+.v-login-card-head {
+  text-align: center;
+  margin-bottom: 2px;
+}
+.v-login-mark {
+  width: 38px;
+  height: 38px;
+  border-radius: 11px;
+  display: inline-grid;
+  place-items: center;
+  color: #fff;
+  background: var(--v-gradient);
+  box-shadow: 0 6px 18px -4px var(--v-brand-glow), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+  margin-bottom: 9px;
+}
+.v-login-card-head h2 {
+  font-family: var(--font-display);
+  font-size: 22px;
+  font-weight: 560;
+  letter-spacing: -0.01em;
+  margin: 0 0 3px;
+  color: var(--v-text);
+}
+.v-login-card-head p {
+  font-size: 13px;
+  color: var(--v-text-muted);
+  margin: 0;
+}
+
+.v-sso-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.v-sso {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 40px;
+  border-radius: 10px;
+  border: 1px solid var(--v-line-strong);
+  background: var(--v-bg-elevated);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--v-text);
+  transition: background 120ms, border-color 120ms, transform 120ms;
+}
+.v-sso:hover:not(:disabled) {
+  background: var(--v-bg-raised);
+  border-color: color-mix(in srgb, var(--v-brand) 40%, var(--v-line-strong));
+}
+.v-sso:active:not(:disabled) {
+  transform: translateY(1px);
+}
+.v-sso:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.v-login-or {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--v-text-muted);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.6px;
+  margin: 1px 0;
+}
+.v-login-or::before,
+.v-login-or::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--v-line);
+}
+
+.v-login-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.v-login-lbl {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--v-text-dim);
+}
+.v-login-forgot {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--v-brand-hi);
+  text-decoration: none;
+}
+.v-login-forgot:hover {
+  text-decoration: underline;
+}
+.v-login-inputwrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.v-login-input-ico {
+  position: absolute;
+  left: 12px;
+  color: var(--v-text-muted);
+  pointer-events: none;
+}
+.v-login-inputwrap input {
+  width: 100%;
+  height: 42px;
+  padding: 0 42px;
+  border-radius: 10px;
+  border: 1px solid var(--v-line-strong);
+  background: var(--v-bg-inset);
+  font-size: 14px;
+  color: var(--v-text);
+  outline: none;
+  transition: border-color 120ms, box-shadow 120ms, background 120ms;
+}
+.v-login-inputwrap input::placeholder {
+  color: var(--v-text-muted);
+}
+.v-login-inputwrap input:focus {
+  border-color: var(--v-brand);
+  box-shadow: 0 0 0 3px var(--v-brand-glow);
+}
+.v-login-eye {
+  position: absolute;
+  right: 8px;
+  width: 30px;
+  height: 30px;
+  border-radius: 7px;
+  display: grid;
+  place-items: center;
+  color: var(--v-text-muted);
+}
+.v-login-eye:hover {
+  color: var(--v-text);
+  background: var(--v-bg-raised);
+}
+
+.v-strength {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin-top: 2px;
+}
+.v-strength-bars {
+  display: flex;
+  gap: 4px;
+  flex: 1;
+}
+.v-strength-bars span {
+  flex: 1;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--v-line-strong);
+  transition: background 160ms;
+}
+.v-strength-bars.s1 span.on {
+  background: var(--v-err);
+}
+.v-strength-bars.s2 span.on {
+  background: var(--v-warn);
+}
+.v-strength-bars.s3 span.on {
+  background: #a3e635;
+}
+.v-strength-bars.s4 span.on {
+  background: var(--v-ok);
+}
+.v-strength-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--v-text-muted);
+  min-width: 66px;
+  text-align: right;
+}
+.v-login-caps {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--v-warn);
+  margin-top: 4px;
+}
+
+.v-login-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.v-login-remember {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--v-text-dim);
+  cursor: pointer;
+  user-select: none;
+}
+.v-login-remember input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+.v-login-check {
+  width: 17px;
+  height: 17px;
+  border-radius: 5px;
+  border: 1.5px solid var(--v-line-strong);
+  display: grid;
+  place-items: center;
+  background: var(--v-bg-inset);
+  color: #fff;
+  transition: background 120ms, border-color 120ms;
+}
+.v-login-remember input:checked + .v-login-check {
+  background: var(--v-brand);
+  border-color: var(--v-brand);
+}
+
+.v-login-error,
+.v-login-warn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  padding: 9px 12px;
+  border-radius: 9px;
+  line-height: 1.4;
+}
+.v-login-error {
+  background: var(--v-err-dim);
+  color: var(--v-err);
+  border: 1px solid color-mix(in srgb, var(--v-err) 30%, transparent);
+}
+.v-login-warn {
+  background: var(--v-warn-dim);
+  color: var(--v-warn);
+}
+
+.v-login-submit {
+  height: 44px;
+  border-radius: 11px;
+  background: var(--v-gradient);
+  color: #fff;
+  font-size: 14px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  box-shadow: 0 8px 24px -8px var(--v-brand-glow), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  transition: transform 120ms, filter 120ms;
+  margin-top: 2px;
+}
+.v-login-submit:hover:not(:disabled) {
+  filter: brightness(1.1);
+}
+.v-login-submit:active:not(:disabled) {
+  transform: translateY(1px);
+}
+.v-login-submit:disabled {
+  opacity: 0.7;
+  cursor: default;
+}
+.v-login-submit .spin {
+  animation: v-spin 0.8s linear infinite;
+}
+
+.v-login-hint {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--v-text-muted);
+  margin: 3px 0 0;
+  line-height: 1.4;
+}
+.v-login-hint b {
+  color: var(--v-text-dim);
+}
+.v-login-hint svg {
+  color: var(--v-brand-hi);
+  flex-shrink: 0;
+}
+
+.v-login-legal {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  width: 100%;
+  max-width: 400px;
+  font-size: 11.5px;
+  color: var(--v-text-muted);
+}
+.v-login-legal-links {
+  display: flex;
+  gap: 14px;
+}
+.v-login-legal a {
+  color: var(--v-text-muted);
+  text-decoration: none;
+}
+.v-login-legal a:hover {
+  color: var(--v-text);
+}
+
+/* ---------------- responsive ---------------- */
+@media (max-width: 900px) {
+  .v-login {
+    grid-template-columns: 1fr;
+  }
+  .v-login-brand {
+    display: none;
+  }
+  .v-login-formwrap {
+    padding-top: 60px;
+  }
+}

@@ -1,0 +1,190 @@
+/* =========================================================================
+   VELOCITY DESIGN TOKENS — theme-aware (dark = black→violet glow, light = clean)
+   The single source of truth for color, type, space, motion, elevation.
+   Theme is switched via  <html data-theme="dark|light">.
+   ========================================================================= */
+
+:root {
+  /* --- Type: elegant serif brand voice + dense UI sans + data mono --- */
+  --font-display: 'Fraunces Variable', 'Fraunces', Georgia, 'Times New Roman', serif;
+  --font-ui: 'Inter Variable', 'Inter', ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono Variable', 'JetBrains Mono', ui-monospace, 'SFMono-Regular', monospace;
+
+  --fs-9: 9px;
+  --fs-10: 10px;
+  --fs-11: 11px;
+  --fs-12: 12px;
+  --fs-13: 13px;
+  --fs-14: 14px;
+  --fs-16: 16px;
+  --fs-18: 18px;
+  --fs-22: 22px;
+  --fs-28: 28px;
+
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-6: 24px;
+  --sp-8: 32px;
+
+  --r-sm: 5px;
+  --r-md: 8px;
+  --r-lg: 12px;
+  --r-xl: 16px;
+  --r-pill: 999px;
+
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --dur-fast: 110ms;
+  --dur-mid: 200ms;
+  --dur-slow: 360ms;
+
+  --topbar-h: 46px;
+  --ribbon-h: 128px;
+  --z-canvas: 1;
+  --z-panel: 20;
+  --z-popover: 60;
+  --z-modal: 100;
+  --z-toast: 120;
+
+  /* --- Brand: violet → fuchsia (the signature) — shared across themes --- */
+  --v-brand: #8b5cf6;
+  --v-brand-hi: #b79bff;
+  --v-brand-lo: #6d28d9;
+  --v-brand-cyan: #d946ef;
+  --v-brand-glow: rgba(139, 92, 246, 0.5);
+  --v-gradient: linear-gradient(120deg, #6d28d9 0%, #8b5cf6 42%, #d946ef 100%);
+  --v-gradient-vivid: linear-gradient(120deg, #7c3aed 0%, #a855f7 40%, #ec4899 100%);
+  --v-gradient-soft: linear-gradient(120deg, rgba(139, 92, 246, 0.2), rgba(217, 70, 239, 0.12));
+
+  /* --- Tool category palette — vivid, glowy, multicolor --- */
+  --cat-inout: #34d399;
+  --cat-prep: #38bdf8;
+  --cat-join: #a78bfa;
+  --cat-parse: #fb7185;
+  --cat-transform: #fb923c;
+  --cat-indb: #2dd4bf;
+  --cat-reporting: #f472b6;
+  --cat-documentation: #94a3b8;
+  --cat-spatial: #4ade80;
+  --cat-investigation: #22d3ee;
+  --cat-predictive: #c084fc;
+  --cat-abtesting: #fbbf24;
+  --cat-timeseries: #60a5fa;
+  --cat-ai: #e879f9;
+  --cat-developer: #cbd5e1;
+  --cat-interface: #818cf8;
+  --cat-dataquality: #f43f5e;
+}
+
+/* ======================= DARK — black → violet, glow ===================== */
+:root,
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  --v-bg-void: #050409;
+  --v-bg-base: #09070f;       /* canvas — a violet ambient is layered on top */
+  --v-bg-surface: #0d0b16;
+  --v-bg-elevated: #14111f;
+  --v-bg-raised: #1e1930;
+  --v-bg-inset: #070510;
+
+  --v-line: #241f38;
+  --v-line-strong: #362d54;
+  --v-line-soft: #191428;
+
+  --v-text: #f2eefc;
+  --v-text-dim: #aaa2c8;
+  --v-text-muted: #6f6791;
+  --v-text-faint: #453e5e;
+  --v-text-inverse: #09070f;
+
+  --v-brand-hi: #b79bff;
+  --v-brand-glow: rgba(139, 92, 246, 0.5);
+
+  --v-ok: #34d399;
+  --v-ok-dim: rgba(52, 211, 153, 0.15);
+  --v-warn: #fbbf24;
+  --v-warn-dim: rgba(251, 191, 36, 0.15);
+  --v-err: #fb7185;
+  --v-err-dim: rgba(251, 113, 133, 0.16);
+  --v-info: #38bdf8;
+  --v-info-dim: rgba(56, 189, 248, 0.15);
+
+  /* ambient glow strength for tiles/nodes (0..1-ish) */
+  --glow-tile: 0.5;
+  --glow-node: 0.42;
+  --canvas-ambient: radial-gradient(1100px 620px at 72% -8%, rgba(139, 92, 246, 0.14), transparent 58%),
+    radial-gradient(900px 520px at 12% 108%, rgba(217, 70, 239, 0.08), transparent 60%);
+  --panel-grad: linear-gradient(180deg, #0f0c1a, #0b0913);
+  --topbar-grad: linear-gradient(180deg, #120e20, #0b0912);
+  --ribbon-grad: linear-gradient(180deg, #0e0b18, #0a0812);
+  --dots-color: #221c38;
+  --scrim: rgba(5, 4, 9, 0.62);
+
+  --sh-1: 0 1px 2px rgba(0, 0, 0, 0.5);
+  --sh-2: 0 6px 18px rgba(0, 0, 0, 0.5);
+  --sh-3: 0 16px 40px rgba(0, 0, 0, 0.6);
+  --sh-pop: 0 20px 56px rgba(0, 0, 0, 0.66), 0 0 0 1px var(--v-line-strong);
+  --sh-glow: 0 0 0 1px rgba(139, 92, 246, 0.55), 0 10px 34px rgba(139, 92, 246, 0.32);
+}
+
+/* ========================= LIGHT — clean, airy ========================= */
+:root[data-theme='light'] {
+  color-scheme: light;
+
+  --v-bg-void: #eceef6;
+  --v-bg-base: #f6f7fc;
+  --v-bg-surface: #ffffff;
+  --v-bg-elevated: #ffffff;
+  --v-bg-raised: #f1f2f9;
+  --v-bg-inset: #f5f6fc;
+
+  --v-line: #e5e7f1;
+  --v-line-strong: #d2d5e6;
+  --v-line-soft: #eef0f7;
+
+  --v-text: #171627;
+  --v-text-dim: #4e4d69;
+  --v-text-muted: #8585a2;
+  --v-text-faint: #b3b3c8;
+  --v-text-inverse: #ffffff;
+
+  --v-brand: #7c3aed;
+  --v-brand-hi: #6d28d9;
+  --v-brand-lo: #a855f7;
+  --v-brand-glow: rgba(124, 58, 237, 0.22);
+
+  --v-ok: #059669;
+  --v-ok-dim: rgba(5, 150, 105, 0.12);
+  --v-warn: #d97706;
+  --v-warn-dim: rgba(217, 119, 6, 0.12);
+  --v-err: #e11d48;
+  --v-err-dim: rgba(225, 29, 72, 0.1);
+  --v-info: #0284c7;
+  --v-info-dim: rgba(2, 132, 199, 0.12);
+
+  /* deepen a few too-light category colors so they read on white */
+  --cat-documentation: #64748b;
+  --cat-developer: #6b7280;
+  --cat-transform: #ea7317;
+  --cat-abtesting: #d97706;
+
+  --glow-tile: 0.14;
+  --glow-node: 0.1;
+  --canvas-ambient: radial-gradient(1100px 620px at 72% -8%, rgba(124, 58, 237, 0.06), transparent 58%);
+  --panel-grad: linear-gradient(180deg, #ffffff, #fafbfe);
+  --topbar-grad: linear-gradient(180deg, #ffffff, #f7f8fd);
+  --ribbon-grad: linear-gradient(180deg, #fbfcff, #f4f5fb);
+  --dots-color: #dcdfec;
+  --scrim: rgba(30, 27, 55, 0.28);
+
+  --sh-1: 0 1px 2px rgba(24, 24, 48, 0.06);
+  --sh-2: 0 6px 20px -6px rgba(24, 24, 48, 0.14);
+  --sh-3: 0 18px 44px -12px rgba(24, 24, 48, 0.22);
+  --sh-pop: 0 24px 60px -20px rgba(24, 24, 48, 0.28), 0 0 0 1px var(--v-line);
+  --sh-glow: 0 0 0 1px rgba(124, 58, 237, 0.4), 0 10px 30px -8px rgba(124, 58, 237, 0.28);
+}

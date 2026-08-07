@@ -1,0 +1,1496 @@
+"""Workflow (JSON) -> a single fused DuckDB SQL query.
+
+Each node becomes a nested subquery; DuckDB's optimizer fuses and streams the
+whole graph. No data is materialized between tools. Preview = wrap + LIMIT.
+"""
+from __future__ import annotations
+from typing import Callable
+from .vel import vel_to_sql
+
+
+def q(name: str) -> str:
+    return '"' + str(name).replace('"', '""') + '"'
+
+
+def safe_ident(prefix: str, node_id: str) -> str:
+    """Sanitize a (possibly hyphenated) node id into a valid SQL identifier."""
+    import re
+    return prefix + re.sub(r"[^A-Za-z0-9_]", "_", str(node_id))
+
+
+def mg_names(node_id: str) -> tuple[str, str]:
+    """Make Group materialized view + mapping table names. Must match register_makegroups()."""
+    return safe_ident("mgout_", node_id), safe_ident("mgmap_", node_id)
+
+
+def sqltype(t: str) -> str:
+    return {
+        "string": "VARCHAR", "int": "BIGINT", "float": "DOUBLE",
+        "decimal": "DECIMAL(38,4)", "bool": "BOOLEAN", "date": "DATE",
+        "datetime": "TIMESTAMP",
+    }.get(t, "VARCHAR")
+
+
+# coerce a possibly-formatted numeric column ($1,234.56 / 1 234) to DOUBLE for math
+def numx(c: str) -> str:
+    return f"TRY_CAST(regexp_replace(CAST({q(c)} AS VARCHAR), '[$,€£₹\\s]', '', 'g') AS DOUBLE)"
+
+
+# supported explicit date layouts -> strptime pattern
+DATE_FMT = {
+    "yyyy-mm-dd": "%Y-%m-%d",
+    "dd-mm-yyyy": "%d-%m-%Y",
+    "mm-dd-yyyy": "%m-%d-%Y",
+    "yyyy-dd-mm": "%Y-%d-%m",
+}
+
+
+def _expand_delims(raw: str) -> list[str]:
+    """Expand delimiter escapes (\\t \\n \\r \\s \\\\) into literal chars."""
+    esc = {"t": "\t", "n": "\n", "r": "\r", "s": " ", "\\": "\\"}
+    out, i, s = [], 0, str(raw)
+    while i < len(s):
+        if s[i] == "\\" and i + 1 < len(s):
+            out.append(esc.get(s[i + 1], s[i + 1]))
+            i += 2
+        else:
+            out.append(s[i])
+            i += 1
+    return [c for c in out if c != ""]
+
+
+def _delim_class(raw: str) -> str:
+    """Build a regex character class matching any of the delimiter characters."""
+    chars = _expand_delims(raw) or [","]
+    parts = []
+    for ch in dict.fromkeys(chars):  # dedupe, preserve order
+        if ch in "\\^]-":
+            parts.append("\\" + ch)
+        elif ch == "\t":
+            parts.append("\\t")
+        elif ch == "\n":
+            parts.append("\\n")
+        elif ch == "\r":
+            parts.append("\\r")
+        else:
+            parts.append(ch)
+    return "[" + "".join(parts) + "]"
+
+
+def _sql_lit(s: str) -> str:
+    return str(s).replace("\\", "\\\\").replace("'", "''")
+
+
+def _rx_lit(s: str) -> str:
+    """Escape a regex/replacement for a DuckDB single-quoted literal.
+
+    DuckDB does NOT process backslash escapes inside single quotes, so '\\d'
+    is already the regex \\d — only single quotes must be doubled. Escaping
+    backslashes here would corrupt the pattern.
+    """
+    return str(s).replace("'", "''")
+
+
+def _count_groups(pat: str) -> int:
+    """Count capturing groups '(' — ignoring escaped '\\(' and non-capturing '(?'."""
+    n, i, s = 0, 0, str(pat)
+    while i < len(s):
+        if s[i] == "\\":
+            i += 2
+            continue
+        if s[i] == "(" and s[i + 1:i + 2] != "?":
+            n += 1
+        i += 1
+    return n
+
+
+def _dollar_to_backslash(s: str) -> str:
+    """Alteryx replacement backrefs ($1) -> DuckDB/Boost (\\1)."""
+    import re
+    return re.sub(r"\$(\d+)", r"\\\1", str(s))
+
+
+_ALTERYX_FMT_TOK = {
+    "yyyy": "%Y", "yy": "%y", "MM": "%m", "dd": "%d", "HH": "%H", "hh": "%I",
+    "mm": "%M", "ss": "%S", "ffff": "%f", "fff": "%f", "ff": "%f", "tt": "%p",
+    "M": "%m", "d": "%d", "H": "%H", "h": "%I", "s": "%S", "y": "%y",
+}
+
+
+def alteryx_fmt(fmt: str) -> str:
+    """Convert an Alteryx pattern-style datetime format (e.g. 'dd/MM/yyyy HH:mm:ss')
+    to a strptime/strftime %-format. If it already contains '%', pass through."""
+    import re
+    fmt = str(fmt or "")
+    if "%" in fmt:
+        return fmt
+    rx = re.compile("|".join(sorted((re.escape(k) for k in _ALTERYX_FMT_TOK), key=len, reverse=True)))
+    return rx.sub(lambda m: _ALTERYX_FMT_TOK[m.group(0)], fmt)
+
+
+def date_parse(col_sql: str, fmt: str | None) -> str:
+    """Null-safe parse of a date column to DATE.
+
+    fmt None/"auto" -> DuckDB auto-detect (ISO etc.). An explicit layout parses
+    with try_strptime after normalizing separators (/, ., space -> '-'), so
+    dd/mm/yyyy, dd.mm.yyyy and dd-mm-yyyy all work. Blank / malformed -> NULL.
+    """
+    iso = f"TRY_CAST({col_sql} AS DATE)"  # already-DATE columns + ISO strings
+    if not fmt or fmt == "auto" or fmt not in DATE_FMT:
+        return iso
+    norm = f"regexp_replace(CAST({col_sql} AS VARCHAR), '[/.\\s]', '-', 'g')"
+    strp = f"TRY_CAST(try_strptime({norm}, '{DATE_FMT[fmt]}') AS DATE)"
+    # explicit layout wins when the raw string is still present; otherwise fall back
+    # to the ISO cast (DuckDB may have already parsed the column to DATE at ingest).
+    return f"COALESCE({strp}, {iso})"
+
+
+AGG = {
+    "sum": lambda c: f"sum({numx(c)})",
+    "avg": lambda c: f"avg({numx(c)})",
+    "mean": lambda c: f"avg({numx(c)})",
+    "min": lambda c: f"min({q(c)})",
+    "max": lambda c: f"max({q(c)})",
+    "count": lambda c: "count(*)",
+    "countnonnull": lambda c: f"count({q(c)})",
+    "countdistinct": lambda c: f"count(DISTINCT {q(c)})",
+    "median": lambda c: f"median({numx(c)})",
+    "p25": lambda c: f"quantile_cont({numx(c)}, 0.25)",
+    "p75": lambda c: f"quantile_cont({numx(c)}, 0.75)",
+    "p90": lambda c: f"quantile_cont({numx(c)}, 0.90)",
+    "std": lambda c: f"stddev_samp({numx(c)})",
+    "variance": lambda c: f"var_samp({numx(c)})",
+    "product": lambda c: f"product({numx(c)})",
+    "mode": lambda c: f"mode({q(c)})",
+    "countnull": lambda c: f"(count(*) - count({q(c)}))",
+    "countblank": lambda c: f"count(*) FILTER (WHERE {q(c)} IS NULL OR trim(CAST({q(c)} AS VARCHAR)) = '')",
+    "countnonblank": lambda c: f"count(*) FILTER (WHERE {q(c)} IS NOT NULL AND trim(CAST({q(c)} AS VARCHAR)) <> '')",
+    "first": lambda c: f"first({q(c)})",
+    "last": lambda c: f"last({q(c)})",
+    "longest": lambda c: f"arg_max(CAST({q(c)} AS VARCHAR), length(CAST({q(c)} AS VARCHAR)))",
+    "shortest": lambda c: f"arg_min(CAST({q(c)} AS VARCHAR), length(CAST({q(c)} AS VARCHAR)))",
+    "concat": lambda c: f"string_agg(CAST({q(c)} AS VARCHAR), ', ')",
+    "concatdistinct": lambda c: f"string_agg(DISTINCT CAST({q(c)} AS VARCHAR), ', ')",
+}
+
+
+class CompileError(Exception):
+    pass
+
+
+class Compiler:
+    def __init__(self, workflow: dict, resolve_source: Callable[[str], str],
+                 probe: "Callable[[str, bool], list[dict]] | None" = None):
+        self.nodes = {n["id"]: n for n in workflow.get("nodes", [])}
+        self.edges = workflow.get("edges", [])
+        self.resolve = resolve_source
+        # probe(sql, stats) -> [{"name","type","nonnull"?}] — lets schema-aware tools
+        # (Data Cleansing) know column types / all-null columns at compile time.
+        self.probe = probe
+        self._stack: set[tuple[str, str]] = set()
+
+    def inputs(self, node_id: str, anchor: str) -> list[tuple[str, str]]:
+        out = []
+        for e in self.edges:
+            if e["target"] == node_id and e["targetAnchor"] == anchor:
+                out.append((e["source"], e["sourceAnchor"]))
+        return out
+
+    def one_input(self, node_id: str, anchor: str = "input") -> str:
+        srcs = self.inputs(node_id, anchor)
+        if not srcs:
+            raise CompileError(f"Node {node_id} has no '{anchor}' input")
+        return self.sql_for(*srcs[0])
+
+    def _joinmulti_select(self, sqls: list[str], keys: list[str], n: int) -> str:
+        """Join Multiple projection: keys COALESCE'd across all inputs; every other
+        column kept, with an input-number suffix when its name repeats (Alteryx
+        marks duplicates for manual deselection — auto-renaming is safer)."""
+        schemas: list[list[str]] = []
+        if self.probe is not None:
+            try:
+                schemas = [[m["name"] for m in self.probe(s)] for s in sqls]
+            except Exception:  # noqa: BLE001
+                schemas = []
+        if not schemas or any(not s for s in schemas):
+            return "*"  # schema unknown (probe-less compile): raw star
+        keyset = {k.lower() for k in keys}
+        parts = []
+        for k in keys:
+            refs = ", ".join(f"j{i}.{q(k)}" for i in range(n))
+            parts.append(f"COALESCE({refs}) AS {q(k)}")
+        seen = set(keyset)
+        for i, cols in enumerate(schemas):
+            for c in cols:
+                if c.lower() in keyset or c == "__rn":
+                    continue
+                name = c
+                if name.lower() in seen:
+                    base, k2 = f"{c}_{i + 1}", 2
+                    name = base
+                    while name.lower() in seen:
+                        name = f"{base}_{k2}"
+                        k2 += 1
+                seen.add(name.lower())
+                parts.append(f"j{i}.{q(c)} AS {q(name)}")
+        return ", ".join(parts) if parts else "*"
+
+    def sql_for(self, node_id: str, anchor: str) -> str:
+        key = (node_id, anchor)
+        if key in self._stack:
+            raise CompileError("Cycle detected")
+        self._stack.add(key)
+        try:
+            return self._dispatch(node_id, anchor)
+        finally:
+            self._stack.discard(key)
+
+    def _dispatch(self, node_id: str, anchor: str) -> str:
+        node = self.nodes.get(node_id)
+        if not node:
+            raise CompileError(f"Unknown node {node_id}")
+        tool = node["toolId"]
+        cfg = node.get("config", {}) or {}
+
+        if tool in ("velocity.input", "velocity.dbinput", "velocity.s3input",
+                    "velocity.restinput", "velocity.deltaread", "velocity.directory",
+                    "velocity.gsheets"):
+            src = self.resolve(cfg.get("source", ""))
+            if anchor == "quarantine":
+                # malformed rows are dropped at ingest; nothing to quarantine at query time
+                return f"SELECT * FROM {src} WHERE FALSE"
+            ff = cfg.get("filenameField")
+            if ff:
+                fname = str(cfg.get("source", "")).replace("'", "")
+                sql = f"SELECT *, '{fname}' AS {q(ff)} FROM {src}"
+            else:
+                sql = f"SELECT * FROM {src}"
+            lim = int(cfg.get("limit", 0) or 0)
+            if lim > 0:
+                sql = f"SELECT * FROM ({sql}) LIMIT {lim}"
+            return sql
+
+        if tool == "velocity.textinput":
+            return "SELECT NULL WHERE FALSE"  # handled client-side; placeholder
+
+        if tool in ("velocity.browse", "velocity.output", "velocity.chart"):
+            return f"SELECT * FROM ({self.one_input(node_id)})"
+
+        if tool == "velocity.select":
+            inp = self.one_input(node_id)
+            grid = cfg.get("grid") or {}
+            colcfg = grid.get("cols") or {}
+            order = grid.get("order") or []
+            if not order:
+                keep = cfg.get("keep") or []  # legacy
+                sel = ", ".join(q(c) for c in keep) if keep else "*"
+                return f"SELECT {sel} FROM ({inp})"
+            parts = []
+            for name in order:
+                c = colcfg.get(name, {})
+                if c.get("keep") is False:
+                    continue
+                # TRY_CAST: a type override on dirty values yields NULL, never a crash.
+                expr = f"TRY_CAST({q(name)} AS {sqltype(c['type'])})" if c.get("type") else q(name)
+                alias = c.get("rename") or name
+                parts.append(f"{expr} AS {q(alias)}")
+            return f"SELECT {', '.join(parts) if parts else '*'} FROM ({inp})"
+
+        if tool == "velocity.filter":
+            inp = self.one_input(node_id)
+            cond = self._filter_cond(cfg)
+            if anchor == "false":
+                return f"SELECT * FROM ({inp}) WHERE NOT COALESCE(({cond}), FALSE)"
+            return f"SELECT * FROM ({inp}) WHERE COALESCE(({cond}), FALSE)"
+
+        if tool == "velocity.formula":
+            sql = self.one_input(node_id)
+            formulas = cfg.get("formulas")
+            if formulas is None:
+                formulas = [{"target": cfg.get("target", "NewField"), "type": cfg.get("type", "auto"), "expression": cfg.get("expression", "NULL")}]
+            for fd in formulas:
+                if not fd.get("expression"):
+                    continue
+                expr = vel_to_sql(fd["expression"])
+                if fd.get("type") and fd["type"] != "auto":
+                    expr = f"TRY_CAST({expr} AS {sqltype(fd['type'])})"
+                sql = f"SELECT *, ({expr}) AS {q(fd.get('target', 'NewField'))} FROM ({sql})"
+            return sql
+
+        if tool == "velocity.sort":
+            inp = self.one_input(node_id)
+            keys = cfg.get("keys")
+            if keys is None and cfg.get("column"):
+                keys = [{"column": cfg["column"], "dir": cfg.get("dir", "asc")}]
+            keys = [k for k in (keys or []) if k.get("column")]
+            if not keys:
+                return f"SELECT * FROM ({inp})"
+            order = ", ".join(f"{q(k['column'])} {'DESC' if k.get('dir') == 'desc' else 'ASC'} NULLS LAST" for k in keys)
+            return f"SELECT * FROM ({inp}) ORDER BY {order}"
+
+        if tool == "velocity.sample":
+            inp = self.one_input(node_id)
+            n = int(cfg.get("n", 100) or 100)
+            method = cfg.get("method", "first")
+            grp = cfg.get("groupBy") or []
+            part = f"PARTITION BY {', '.join(q(g) for g in grp)} " if grp else ""
+            if method == "chance":
+                seed = int(cfg.get("seed", 42) or 42)
+                pct = max(0.0, min(100.0, 100.0 / max(1, n)))
+                return f"SELECT * FROM ({inp}) USING SAMPLE {pct}% (bernoulli, {seed})"
+            if method == "first" and not grp:
+                return f"SELECT * FROM ({inp}) LIMIT {n}"
+            base = f"SELECT *, row_number() OVER ({part}ORDER BY 1) AS __rn, count(*) OVER ({part}) AS __cnt FROM ({inp})"
+            if method == "last":
+                where = f"__rn > __cnt - {n}"
+            elif method == "skip":
+                where = f"__rn > {n}"
+            elif method == "everyn":
+                where = f"(__rn - 1) % {n} = 0"
+            elif method == "firstpct":
+                where = f"__rn <= ceil(__cnt * {n} / 100.0)"
+            else:
+                where = f"__rn <= {n}"
+            return f"SELECT * EXCLUDE(__rn, __cnt) FROM ({base}) WHERE {where}"
+
+        if tool == "velocity.randpct":
+            inp = self.one_input(node_id)
+            pct = float(cfg.get("pct", 10) or 10)
+            seed = int(cfg.get("seed", 42) or 42)
+            return f"SELECT * FROM ({inp}) USING SAMPLE {pct}% (bernoulli, {seed})"
+
+        if tool == "velocity.recordid":
+            inp = self.one_input(node_id)
+            name = cfg.get("name", "RecordID")
+            start = int(cfg.get("start", 1) or 1)
+            return f"SELECT (row_number() OVER () + {start - 1}) AS {q(name)}, * FROM ({inp})"
+
+        if tool == "velocity.unique":
+            inp = self.one_input(node_id)
+            keys = cfg.get("keys") or []
+            if keys:
+                part = ", ".join(q(k) for k in keys)
+                op = "= 1" if anchor != "dupe" else "> 1"
+                return f"SELECT * FROM ({inp}) QUALIFY row_number() OVER (PARTITION BY {part}) {op}"
+            return f"SELECT DISTINCT * FROM ({inp})" if anchor != "dupe" else f"SELECT * FROM ({inp}) WHERE FALSE"
+
+        if tool == "velocity.summarize":
+            inp = self.one_input(node_id)
+            group = cfg.get("groupBy") or []
+            aggs = [a for a in (cfg.get("aggs") or []) if a.get("column") and a.get("fn")]
+            sel = []
+            for g in group:
+                sel.append(q(g))
+            for a in aggs:
+                fn = AGG.get(a["fn"], AGG["sum"])
+                alias = a.get("as") or f"{a['fn']}_{a['column']}"
+                sel.append(f"{fn(a['column'])} AS {q(alias)}")
+            if not sel:
+                sel = ["count(*) AS \"Count\""]
+            gb = f" GROUP BY {', '.join(q(g) for g in group)}" if group else ""
+            return f"SELECT {', '.join(sel)} FROM ({inp}){gb}"
+
+        if tool == "velocity.countrecords":
+            return f'SELECT count(*) AS "Count" FROM ({self.one_input(node_id)})'
+
+        if tool == "velocity.makecolumns":
+            inp = self.one_input(node_id)
+            n = int(cfg.get("num", 3) or 3)
+            if cfg.get("layout") == "vertical":
+                base = f"SELECT *, (row_number() OVER () - 1) AS __rn, count(*) OVER () AS __cnt FROM ({inp})"
+                idx = (f"SELECT * EXCLUDE(__rn, __cnt), "
+                       f"(__rn % CAST(ceil(__cnt::DOUBLE / {n}) AS INT)) AS __grp, "
+                       f"(__rn // CAST(ceil(__cnt::DOUBLE / {n}) AS INT)) AS __pos FROM ({base})")
+            else:
+                idx = (f"SELECT * EXCLUDE(__rn), (__rn % {n}) AS __pos, (__rn // {n}) AS __grp "
+                       f"FROM (SELECT *, (row_number() OVER () - 1) AS __rn FROM ({inp}))")
+            return f"SELECT * EXCLUDE(__grp) FROM (PIVOT ({idx}) ON __pos USING first(COLUMNS(* EXCLUDE (__grp, __pos))) GROUP BY __grp ORDER BY __grp)"
+
+        if tool == "velocity.union":
+            srcs = self.inputs(node_id, "input")
+            if not srcs:
+                raise CompileError("Union has no inputs")
+            parts = [f"SELECT * FROM ({self.sql_for(s, a)})" for s, a in srcs]
+            joiner = " UNION ALL " if cfg.get("by") == "position" else " UNION ALL BY NAME "
+            return joiner.join(parts)
+
+        if tool in ("velocity.join", "velocity.semijoin"):
+            left = self.sql_for(*self.inputs(node_id, "left")[0])
+            right = self.sql_for(*self.inputs(node_id, "right")[0])
+            # key pairs: cfg.keys=[{left,right}] or legacy leftKey/rightKey
+            pairs = cfg.get("keys") or ([{"left": cfg["leftKey"], "right": cfg.get("rightKey") or cfg["leftKey"]}] if cfg.get("leftKey") else [])
+            pairs = [p for p in pairs if p.get("left")]
+
+            if cfg.get("mode") == "position" and tool == "velocity.join":
+                lp = f"SELECT *, row_number() OVER () AS __rn FROM ({left})"
+                rp = f"SELECT *, row_number() OVER () AS __rn FROM ({right})"
+                if anchor == "left":
+                    return f"SELECT * EXCLUDE(__rn) FROM ({lp}) l WHERE __rn > (SELECT count(*) FROM ({right}))"
+                if anchor == "right":
+                    return f"SELECT * EXCLUDE(__rn) FROM ({rp}) r WHERE __rn > (SELECT count(*) FROM ({left}))"
+                return f"SELECT l.* EXCLUDE(__rn), r.* EXCLUDE(__rn) FROM ({lp}) l JOIN ({rp}) r ON l.__rn = r.__rn"
+
+            on = " AND ".join(f"l.{q(p['left'])} = r.{q(p['right'])}" for p in pairs) or "TRUE"
+            rkeys = ", ".join(q(p["right"]) for p in pairs)
+            if tool == "velocity.semijoin":
+                verb = "NOT EXISTS" if cfg.get("mode") == "anti" else "EXISTS"
+                return f"SELECT l.* FROM ({left}) l WHERE {verb} (SELECT 1 FROM ({right}) r WHERE {on})"
+            if anchor == "left":
+                return f"SELECT l.* FROM ({left}) l WHERE NOT EXISTS (SELECT 1 FROM ({right}) r WHERE {on})"
+            if anchor == "right":
+                return f"SELECT r.* FROM ({right}) r WHERE NOT EXISTS (SELECT 1 FROM ({left}) l WHERE {on})"
+            excl = f" EXCLUDE ({rkeys})" if rkeys else ""
+            return f"SELECT l.*, r.*{excl} FROM ({left}) l JOIN ({right}) r ON {on}"
+
+        if tool == "velocity.appendfields":
+            t = self.sql_for(*self.inputs(node_id, "target")[0])
+            s = self.sql_for(*self.inputs(node_id, "source")[0])
+            return f"SELECT * FROM ({t}) t CROSS JOIN ({s}) s"
+
+        if tool == "velocity.findreplace":
+            # Alteryx Find Replace: F input looked up against R. ONE best match per
+            # F row (longest find value, then R input order) via LEFT JOIN LATERAL —
+            # the old LEFT JOIN duplicated F rows whenever R matched more than once.
+            # Matching uses contains()/starts_with() (literal-safe: no LIKE wildcards).
+            inp = self.sql_for(*self.inputs(node_id, "input")[0])
+            lk = self.sql_for(*self.inputs(node_id, "lookup")[0])
+            fld = q(cfg.get("field"))
+            fval = q(cfg.get("findValue") or cfg.get("field"))
+            ci = bool(cfg.get("caseInsensitive", True))
+            ww = bool(cfg.get("wholeWord"))
+            mm = cfg.get("matchMode", "entire")
+            mode = cfg.get("mode", "append")
+
+            fstr = f"CAST(f.{fld} AS VARCHAR)"
+            rstr = f"CAST(r.{fval} AS VARCHAR)"
+            lhs = f"lower({fstr})" if ci else fstr
+            rhs = f"lower({rstr})" if ci else rstr
+            if mm == "beginning":
+                on = (f"starts_with(' ' || {lhs} || ' ', ' ' || {rhs} || ' ')" if ww
+                      else f"starts_with({lhs}, {rhs})")
+            elif mm == "anypart":
+                on = (f"contains(' ' || {lhs} || ' ', ' ' || {rhs} || ' ')" if ww
+                      else f"contains({lhs}, {rhs})")
+            else:
+                on = f"{lhs} = {rhs}"
+            lat = (f"LEFT JOIN LATERAL (SELECT r.*, {rstr} AS __fv FROM __fr_r r WHERE {on} "
+                   f"ORDER BY length({rstr}) DESC, r.__ord LIMIT 1) m ON TRUE")
+            base = f"WITH __fr_r AS (SELECT *, row_number() OVER () AS __ord FROM ({lk}))"
+            # F row order must survive the lateral join (Alteryx preserves input order)
+            inp = f"SELECT *, row_number() OVER () AS __fr_rn FROM ({inp})"
+            tail = "ORDER BY f.__fr_rn"
+
+            if mode == "replace":
+                rep = q(cfg.get("replaceField") or cfg.get("findValue"))
+                repv = f"CAST(m.{rep} AS VARCHAR)"
+                mfld = f"CAST(f.{fld} AS VARCHAR)"
+                if mm == "entire":
+                    val = f"CASE WHEN m.__fv IS NOT NULL THEN {repv} ELSE {mfld} END"
+                elif mm == "beginning":
+                    val = (f"CASE WHEN m.__fv IS NOT NULL THEN {repv} || "
+                           f"substr({mfld}, length(m.__fv) + 1) ELSE {mfld} END")
+                else:  # anypart
+                    multi = bool(cfg.get("multiFound"))
+                    if ww:
+                        # word-boundary replace via anchored regex (find value escaped)
+                        esc = "m.__fv"
+                        for ch in "\\.^$*+?()[]{}|":
+                            esc = f"replace({esc}, '{ch}', '\\{ch}')" if ch != "\\" else f"replace({esc}, '\\', '\\\\')"
+                        pat = ("'(?i)' || " if ci else "") + f"'(^| )' || {esc} || '( |$)'"
+                        flags = "'g'" if multi else "''"
+                        val = (f"CASE WHEN m.__fv IS NOT NULL THEN "
+                               f"regexp_replace({mfld}, {pat}, '\\1' || {repv} || '\\2', {flags}) "
+                               f"ELSE {mfld} END")
+                    elif multi:
+                        if ci:
+                            esc = "m.__fv"
+                            for ch in "\\.^$*+?()[]{}|":
+                                esc = f"replace({esc}, '{ch}', '\\{ch}')" if ch != "\\" else f"replace({esc}, '\\', '\\\\')"
+                            val = (f"CASE WHEN m.__fv IS NOT NULL THEN "
+                                   f"regexp_replace({mfld}, '(?i)' || {esc}, {repv}, 'g') ELSE {mfld} END")
+                        else:
+                            val = (f"CASE WHEN m.__fv IS NOT NULL THEN "
+                                   f"replace({mfld}, m.__fv, {repv}) ELSE {mfld} END")
+                    else:  # first occurrence only
+                        pos = (f"strpos(lower({mfld}), lower(m.__fv))" if ci
+                               else f"strpos({mfld}, m.__fv)")
+                        val = (f"CASE WHEN m.__fv IS NOT NULL AND {pos} > 0 THEN "
+                               f"substr({mfld}, 1, {pos} - 1) || {repv} || "
+                               f"substr({mfld}, {pos} + length(m.__fv)) ELSE {mfld} END")
+                return f"{base} SELECT f.* EXCLUDE (__fr_rn) REPLACE ({val} AS {fld}) FROM ({inp}) f {lat} {tail}"
+
+            # append mode: chosen R fields (or all but the find column), collision-safe
+            want_raw = cfg.get("appendFields") or []
+            if isinstance(want_raw, str):
+                want_raw = [x.strip() for x in want_raw.split(",")]
+            want = [c for c in want_raw if c]
+            fcols: list[str] = []
+            rcols: list[str] = []
+            if self.probe is not None:
+                try:
+                    fcols = [m["name"] for m in self.probe(inp)]
+                    rcols = [m["name"] for m in self.probe(lk)]
+                except Exception:  # noqa: BLE001
+                    fcols, rcols = [], []
+            if not want:
+                fv_name = (cfg.get("findValue") or cfg.get("field") or "").lower()
+                want = [c for c in rcols if c.lower() != fv_name] if rcols else []
+            if not want:
+                raise CompileError("Find Replace: pick at least one lookup column to append.")
+            taken = {c.lower() for c in fcols}
+            sels = []
+            for c in want:
+                name = c
+                if name.lower() in taken:
+                    name = f"{c}_r"
+                    k2 = 2
+                    while name.lower() in taken:
+                        name = f"{c}_r{k2}"
+                        k2 += 1
+                taken.add(name.lower())
+                sels.append(f"m.{q(c)} AS {q(name)}")
+            return f"{base} SELECT f.* EXCLUDE (__fr_rn), {', '.join(sels)} FROM ({inp}) f {lat} {tail}"
+
+        if tool == "velocity.joinmulti":
+            # Alteryx Join Multiple: FULL OUTER by default ("only output records that
+            # join from all inputs" = inner), join by fields or by record position,
+            # duplicate non-key columns auto-renamed with an input suffix.
+            srcs = self.inputs(node_id, "input")
+            if len(srcs) < 2:
+                raise CompileError("Join Multiple needs at least 2 inputs.")
+            inner = bool(cfg.get("innerOnly"))
+            jkind = "JOIN" if inner else "FULL OUTER JOIN"
+            sqls = [self.sql_for(sid, sa) for sid, sa in srcs]
+
+            if (cfg.get("mode") or "fields").lower() == "position":
+                parts = [f"(SELECT *, row_number() OVER () AS __rn FROM ({s}))" for s in sqls]
+                frm = f"{parts[0]} j0"
+                for i in range(1, len(parts)):
+                    prev = " , ".join(f"j{k}.__rn" for k in range(i))
+                    on = f"j{i}.__rn = COALESCE({prev})" if i > 1 else f"j{i}.__rn = j0.__rn"
+                    frm += f" {jkind} {parts[i]} j{i} ON {on}"
+                sel = self._joinmulti_select(sqls, [], len(srcs))
+                return f"SELECT {sel} FROM {frm}"
+
+            keys = [k for k in (cfg.get("keys") or []) if k]
+            if not keys:
+                raise CompileError("Join Multiple: pick at least one key column (or use record-position mode).")
+            frm = f"({sqls[0]}) j0"
+            for i in range(1, len(sqls)):
+                conds = []
+                for k in keys:
+                    prev = ", ".join(f"j{p}.{q(k)}" for p in range(i))
+                    lhs = f"COALESCE({prev})" if i > 1 else f"j0.{q(k)}"
+                    conds.append(f"j{i}.{q(k)} = {lhs}")
+                frm += f" {jkind} ({sqls[i]}) j{i} ON {' AND '.join(conds)}"
+            sel = self._joinmulti_select(sqls, keys, len(srcs))
+            return f"SELECT {sel} FROM {frm}"
+
+        if tool == "velocity.makegroup":
+            # Connected components are a GLOBAL graph op that does not fit streaming SQL:
+            # the transitive-closure approach is O(N^2) on dense graphs (order/material data
+            # forms giant components and hangs). The backend pre-computes components with
+            # union-find (near-linear) and materializes the result as a temp view; we just
+            # read it here. See register_makegroups() in main.py.
+            out, _ = mg_names(node_id)
+            return f'SELECT * FROM "{out}"'
+
+        if tool == "velocity.fuzzy":
+            srcs = self.inputs(node_id, "input")
+            inp = self.sql_for(*srcs[0])
+            fld = q(cfg.get("field"))
+            thr = float(cfg.get("threshold", 80) or 80) / 100.0
+            af = f"lower(CAST(a.{fld} AS VARCHAR))"
+            bf = f"lower(CAST(b.{fld} AS VARCHAR))"
+            if cfg.get("mode") == "merge" and len(srcs) >= 2:
+                a = self.sql_for(*srcs[0])
+                b = self.sql_for(*srcs[1])
+                block = f"left({af},1) = left({bf},1)"
+                sim = f"jaro_winkler_similarity({af}, {bf}) >= {thr}"
+                if anchor == "unmatched":
+                    return f"SELECT a.* FROM ({a}) a WHERE NOT EXISTS (SELECT 1 FROM ({b}) b WHERE {block} AND {sim})"
+                return f"SELECT DISTINCT a.* FROM ({a}) a JOIN ({b}) b ON {block} AND {sim}"
+            # self-join with first-char blocking, jaro-winkler similarity
+            base = f"SELECT *, row_number() OVER () AS __rid FROM ({inp})"
+            if anchor == "unmatched":
+                return (f"WITH t AS ({base}) SELECT * EXCLUDE(__rid) FROM t a WHERE NOT EXISTS "
+                        f"(SELECT 1 FROM t b WHERE a.__rid <> b.__rid AND lower(left(CAST(a.{fld} AS VARCHAR),1))=lower(left(CAST(b.{fld} AS VARCHAR),1)) "
+                        f"AND jaro_winkler_similarity(lower(CAST(a.{fld} AS VARCHAR)), lower(CAST(b.{fld} AS VARCHAR))) >= {thr})")
+            return (f"WITH t AS ({base}) SELECT DISTINCT a.* EXCLUDE(__rid) FROM t a JOIN t b "
+                    f"ON a.__rid < b.__rid AND lower(left(CAST(a.{fld} AS VARCHAR),1))=lower(left(CAST(b.{fld} AS VARCHAR),1)) "
+                    f"AND jaro_winkler_similarity(lower(CAST(a.{fld} AS VARCHAR)), lower(CAST(b.{fld} AS VARCHAR))) >= {thr}")
+
+        if tool == "velocity.rank":
+            inp = self.one_input(node_id)
+            col = q(cfg.get("column"))
+            d = "DESC" if cfg.get("dir", "desc") == "desc" else "ASC"
+            fn = {"dense": "dense_rank", "standard": "rank", "rownumber": "row_number"}.get(cfg.get("method", "dense"), "dense_rank")
+            alias = q(cfg.get("as", "Rank"))
+            return f"SELECT *, {fn}() OVER (ORDER BY {col} {d}) AS {alias} FROM ({inp})"
+
+        if tool == "velocity.grouprank":
+            inp = self.one_input(node_id)
+            part = ", ".join(q(g) for g in (cfg.get("groupBy") or []))
+            order = q(cfg.get("order"))
+            d = "DESC" if cfg.get("dir", "desc") == "desc" else "ASC"
+            alias = q(cfg.get("as", "Rank"))
+            over = (f"PARTITION BY {part} " if part else "") + f"ORDER BY {order} {d}"
+            return f"SELECT *, dense_rank() OVER ({over}) AS {alias} FROM ({inp})"
+
+        if tool == "velocity.tile":
+            inp = self.one_input(node_id)
+            n = int(cfg.get("tiles", 4) or 4)
+            col = q(cfg.get("column"))
+            method = cfg.get("method", "equalrecords")
+            grp = cfg.get("groupBy") or []
+            part = f"PARTITION BY {', '.join(q(g) for g in grp)} " if grp else ""
+            if method == "uniquevalue":
+                tile = f"dense_rank() OVER ({part}ORDER BY {col})"
+            elif method == "smarttile":
+                nc = numx(cfg.get("column"))
+                pw = f"PARTITION BY {', '.join(q(g) for g in grp)}" if grp else ""
+                z = f"(({nc}) - avg({nc}) OVER ({pw})) / nullif(stddev_samp({nc}) OVER ({pw}), 0)"
+                tile = (f"CASE WHEN {z} < -1.5 THEN -2 WHEN {z} < -0.5 THEN -1 "
+                        f"WHEN {z} <= 0.5 THEN 0 WHEN {z} <= 1.5 THEN 1 ELSE 2 END")
+            elif method == "manual":
+                cuts = [x.strip() for x in str(cfg.get("cutoffs", "")).split(",") if x.strip()]
+                whens = " ".join(f"WHEN {numx(cfg.get('column'))} <= {c} THEN {i + 1}" for i, c in enumerate(cuts))
+                tile = f"CASE {whens} ELSE {len(cuts) + 1} END" if cuts else "1"
+            elif method == "equalsum":
+                # approximate equal-sum: ntile over cumulative sum ordering
+                tile = f"ntile({n}) OVER ({part}ORDER BY {col})"
+            else:  # equalrecords
+                tile = f"ntile({n}) OVER ({part}ORDER BY {col})"
+            base = f"SELECT *, {tile} AS \"Tile_Num\", row_number() OVER () AS __rn FROM ({inp})"
+            # sequence number resets within each (group, tile) so it's correct when grouped
+            seqpart = ", ".join(q(g) for g in grp)
+            seqpart = (seqpart + ', ' if seqpart else '') + '"Tile_Num"'
+            return (f'SELECT * EXCLUDE(__rn), row_number() OVER (PARTITION BY {seqpart} ORDER BY __rn) '
+                    f'AS "Tile_SequenceNum" FROM ({base})')
+
+        if tool == "velocity.binning":
+            inp = self.one_input(node_id)
+            cols = cfg.get("columns") or []
+            n = int(cfg.get("bins", 5) or 5)
+            if not cols:
+                return f"SELECT * FROM ({inp})"
+            extra = ", ".join(f"ntile({n}) OVER (ORDER BY {q(c)}) AS {q(c + '_Tile')}" for c in cols)
+            return f"SELECT *, {extra} FROM ({inp})"
+
+        if tool == "velocity.runningtotal":
+            inp = self.one_input(node_id)
+            cols = cfg.get("columns") or ([cfg["column"]] if cfg.get("column") else [])
+            grp = cfg.get("groupBy") or []
+            part = f"PARTITION BY {', '.join(q(g) for g in grp)} " if grp else ""
+            adds = ", ".join(
+                f'sum({numx(c)}) OVER ({part}ORDER BY __rn ROWS UNBOUNDED PRECEDING) AS {q("RunTot_" + str(c))}'
+                for c in cols
+            ) or "NULL AS __x"
+            return f"SELECT * EXCLUDE(__rn), {adds} FROM (SELECT *, row_number() OVER () AS __rn FROM ({inp}))"
+
+        if tool == "velocity.cumstats":
+            inp = self.one_input(node_id)
+            c = cfg.get("column")
+            grp = cfg.get("groupBy") or []
+            part = f"PARTITION BY {', '.join(q(g) for g in grp)} " if grp else ""
+            win = f"{part}ORDER BY __rn ROWS UNBOUNDED PRECEDING"
+            return (
+                f'SELECT * EXCLUDE(__rn), '
+                f'avg({numx(c)}) OVER ({win}) AS "CumAvg", '
+                f'min({numx(c)}) OVER ({win}) AS "CumMin", '
+                f'max({numx(c)}) OVER ({win}) AS "CumMax", '
+                f'stddev_samp({numx(c)}) OVER ({win}) AS "CumStd" '
+                f"FROM (SELECT *, row_number() OVER () AS __rn FROM ({inp}))"
+            )
+
+        if tool == "velocity.weightedavg":
+            inp = self.one_input(node_id)
+            v = numx(cfg.get("value"))
+            w = numx(cfg.get("weight"))
+            grp = cfg.get("groupBy") or []
+            wexpr = f'sum({v} * {w}) / nullif(sum({w}), 0) AS "WeightedAvg"'
+            if grp:
+                gcols = ", ".join(q(g) for g in grp)
+                return f'SELECT {gcols}, {wexpr} FROM ({inp}) GROUP BY {gcols}'
+            return f'SELECT {wexpr} FROM ({inp})'
+
+        if tool == "velocity.window":
+            inp = self.one_input(node_id)
+            part = cfg.get("partition") or []
+            order = cfg.get("order")
+            pc = f"PARTITION BY {', '.join(q(p) for p in part)} " if part else ""
+            oc = f"ORDER BY {q(order)}" if order else ""
+            fn = cfg.get("fn", "row_number")
+            fnsql = {
+                "rank": "rank()", "dense_rank": "dense_rank()", "row_number": "row_number()",
+                "lag": f"lag({q(order)})", "lead": f"lead({q(order)})",
+                "rolling_avg": f"avg({q(order)}) OVER ({pc}{oc} ROWS 2 PRECEDING)",
+            }.get(fn, "row_number()")
+            if fn == "rolling_avg":
+                return f'SELECT *, {fnsql} AS "Window" FROM ({inp})'
+            return f'SELECT *, {fnsql} OVER ({pc}{oc}) AS "Window" FROM ({inp})'
+
+        if tool == "velocity.multifield":
+            inp = self.one_input(node_id)
+            cols = cfg.get("columns") or []
+            if not cols:
+                return f"SELECT * FROM ({inp})"
+            base = vel_to_sql(cfg.get("expression", "_"))
+            reps = ", ".join(f'({base.replace(chr(34) + "_" + chr(34), q(c))}) AS {q(c)}' for c in cols)
+            return f"SELECT * REPLACE ({reps}) FROM ({inp})"
+
+        if tool == "velocity.selectrecords":
+            inp = self.one_input(node_id)
+            spec = str(cfg.get("ranges", "")).strip()
+            conds = []
+
+            def _int(x: str):
+                try:
+                    return int(str(x).strip())
+                except (TypeError, ValueError):
+                    return None
+
+            for part in [p.strip() for p in spec.split(",") if p.strip()]:
+                if part.endswith("+"):
+                    a = _int(part[:-1])
+                    if a is not None:
+                        conds.append(f"__rn >= {a}")
+                elif "-" in part.strip("-"):  # a genuine a-b range, not a trailing/leading dash
+                    lo, hi = (part.split("-", 1) + [""])[:2]
+                    a, b = _int(lo), _int(hi)
+                    if a is not None and b is not None:
+                        conds.append(f"__rn BETWEEN {a} AND {b}")
+                    elif a is not None:
+                        conds.append(f"__rn >= {a}")
+                else:
+                    a = _int(part)
+                    if a is not None:
+                        conds.append(f"__rn = {a}")
+            where = " OR ".join(conds) or "FALSE"
+            return f"SELECT * EXCLUDE(__rn) FROM (SELECT *, row_number() OVER () AS __rn FROM ({inp})) WHERE {where}"
+
+        if tool == "velocity.crosstab":
+            inp = self.one_input(node_id)
+            group = cfg.get("group") or []
+            header = q(cfg.get("header"))
+            value = q(cfg.get("value"))
+            agg = cfg.get("agg", "sum")
+            gb = f" GROUP BY {', '.join(q(g) for g in group)}" if group else ""
+            return f"PIVOT ({inp}) ON {header} USING {agg}({value}){gb}"
+
+        if tool == "velocity.transpose":
+            inp = self.one_input(node_id)
+            keys = cfg.get("keys") or []
+            data = cfg.get("data") or []
+            if not data:
+                return f"SELECT * FROM ({inp})"
+            datacols = ", ".join(q(d) for d in data)
+            keysel = (", ".join(q(k) for k in keys) + ", ") if keys else ""
+            proj = ", ".join(q(x) for x in [*keys, *data])
+            return f'SELECT {keysel}"Name", "Value" FROM (SELECT {proj} FROM ({inp})) UNPIVOT ("Value" FOR "Name" IN ({datacols}))'
+
+        if tool == "velocity.arrange":
+            # Alteryx Arrange: each record becomes one output row PER row of the
+            # output-fields grid. Column sets align by index; optional Description
+            # column from set-1 field names. Record order preserved.
+            inp = self.one_input(node_id)
+            keys = [k for k in (cfg.get("keys") or []) if k]
+            f1 = [c for c in (cfg.get("fields") or cfg.get("data") or []) if c]
+            f2 = [c for c in (cfg.get("fields2") or []) if c]
+            if not f1:
+                return f"SELECT * FROM ({inp})"
+            h1 = (cfg.get("header") or "Value").strip() or "Value"
+            h2 = (cfg.get("header2") or "Value2").strip() or "Value2"
+            desc_mode = (cfg.get("descMode") or "fieldnames").lower()
+            desc_hdr = (cfg.get("descHeader") or "Description").strip() or "Description"
+            nrows = max(len(f1), len(f2) if f2 else 0)
+            branches = []
+            for i in range(nrows):
+                cells = [f"t.{q(k)}" for k in keys]
+                if desc_mode != "none":
+                    label = f1[i] if i < len(f1) else (f2[i] if i < len(f2) else "")
+                    cells.append(f"'{_sql_lit(label)}' AS {q(desc_hdr)}")
+                v1 = f"CAST(t.{q(f1[i])} AS VARCHAR)" if i < len(f1) else "NULL"
+                cells.append(f"{v1} AS {q(h1)}")
+                if f2:
+                    v2 = f"CAST(t.{q(f2[i])} AS VARCHAR)" if i < len(f2) else "NULL"
+                    cells.append(f"{v2} AS {q(h2)}")
+                branches.append(f"SELECT t.__rn, {i} AS __seq, {', '.join(cells)} FROM __arr t")
+            union = " UNION ALL ".join(branches)
+            return (f"WITH __arr AS (SELECT *, row_number() OVER () AS __rn FROM ({inp})) "
+                    f"SELECT * EXCLUDE (__rn, __seq) FROM ({union}) ORDER BY __rn, __seq")
+
+        if tool == "velocity.createsamples":
+            inp = self.one_input(node_id)
+            est = float(cfg.get("estimation", 60) or 60)
+            val = float(cfg.get("validation", 20) or 20)
+            base = f"SELECT *, (abs(hash(__rn)) % 100) AS __b FROM (SELECT *, row_number() OVER () AS __rn FROM ({inp}))"
+            if anchor == "validation":
+                where = f"__b >= {est} AND __b < {est + val}"
+            elif anchor == "holdout":
+                where = f"__b >= {est + val}"
+            else:
+                where = f"__b < {est}"
+            return f"SELECT * EXCLUDE(__rn, __b) FROM ({base}) WHERE {where}"
+
+        if tool == "velocity.autofield":
+            # Alteryx Auto Field: scan every value and assign the smallest type that
+            # fits. Values with leading zeros stay STRING (the documented Alteryx
+            # rule — '007' is an identifier, not the number 7). Needs a live data
+            # scan, so it uses probe.fetchrow; without a probe it passes through.
+            inp = self.one_input(node_id)
+            fetch = getattr(self.probe, "fetchrow", None) if self.probe else None
+            if fetch is None:
+                return f"SELECT * FROM ({inp})"
+            try:
+                meta = self.probe(inp)
+            except Exception:  # noqa: BLE001
+                return f"SELECT * FROM ({inp})"
+            want = [c for c in (cfg.get("columns") or []) if c]
+            cands = [m["name"] for m in meta if m.get("type") == "string"
+                     and (not want or m["name"] in want)]
+            if not cands:
+                return f"SELECT * FROM ({inp})"
+            aggs = []
+            for c in cands:
+                s = f"trim(CAST({q(c)} AS VARCHAR))"
+                nb = f"({q(c)} IS NOT NULL AND {s} != '')"
+                aggs += [
+                    f"count(*) FILTER (WHERE {nb})",                                    # non-blank
+                    f"count(*) FILTER (WHERE {nb} AND TRY_CAST({s} AS BIGINT) IS NULL)",   # int misses
+                    f"count(*) FILTER (WHERE {nb} AND TRY_CAST({s} AS DOUBLE) IS NULL)",   # num misses
+                    f"count(*) FILTER (WHERE {nb} AND TRY_CAST({s} AS DATE) IS NULL)",     # date misses
+                    f"count(*) FILTER (WHERE {nb} AND regexp_matches({s}, '^-?0[0-9]'))",  # leading zeros
+                ]
+            try:
+                row = fetch(f"SELECT {', '.join(aggs)} FROM ({inp}) _af")
+            except Exception:  # noqa: BLE001
+                return f"SELECT * FROM ({inp})"
+            reps = []
+            for i, c in enumerate(cands):
+                nonblank, int_bad, num_bad, date_bad, lead0 = row[i * 5:i * 5 + 5]
+                if not nonblank:
+                    continue  # all blank -> leave as string
+                s = f"nullif(trim(CAST({q(c)} AS VARCHAR)), '')"
+                if int_bad == 0 and lead0 == 0:
+                    reps.append(f"TRY_CAST({s} AS BIGINT) AS {q(c)}")
+                elif num_bad == 0 and lead0 == 0:
+                    reps.append(f"TRY_CAST({s} AS DOUBLE) AS {q(c)}")
+                elif date_bad == 0:
+                    reps.append(f"TRY_CAST({s} AS DATE) AS {q(c)}")
+            if not reps:
+                return f"SELECT * FROM ({inp})"
+            return f"SELECT * REPLACE ({', '.join(reps)}) FROM ({inp})"
+
+        if tool == "velocity.blockuntildone":
+            # Alteryx Block Until Done: holds records until upstream completes, then
+            # releases outputs 1 -> 2 -> 3. Velocity's engine is pull-based (each
+            # anchor compiles the full upstream on demand), so ordering is inherent;
+            # every anchor is a passthrough.
+            return f"SELECT * FROM ({self.one_input(node_id)})"
+
+        if tool == "velocity.imputation":
+            inp = self.one_input(node_id)
+            cols = cfg.get("columns") or []
+            if not cols:
+                return f"SELECT * FROM ({inp})"
+            strat = cfg.get("strategy", "mean")
+            reps = []
+            for c in cols:
+                qc = q(c)
+                if strat == "zero":
+                    fill = "0"
+                elif strat == "constant":
+                    fill = "'" + str(cfg.get("constant", "")).replace("'", "''") + "'"
+                elif strat == "median":
+                    fill = f"(SELECT median({numx(c)}) FROM t)"
+                elif strat == "mode":
+                    fill = f"(SELECT mode({qc}) FROM t)"
+                else:
+                    fill = f"(SELECT avg({numx(c)}) FROM t)"
+                reps.append(f"COALESCE({qc}, {fill}) AS {qc}")
+            return f"WITH t AS ({inp}) SELECT * REPLACE ({', '.join(reps)}) FROM t"
+
+        if tool == "velocity.cleanse":
+            # Alteryx Data Cleansing parity. Schema-aware via self.probe:
+            #  - numeric columns keep their TYPE (only 'replace nulls with 0' applies)
+            #  - string columns get the text pipeline (+ 'replace nulls with blanks')
+            #  - remove-null-rows / remove-null-columns operate like Alteryx.
+            inp = self.one_input(node_id)
+            cols = list(cfg.get("columns") or [])
+            meta: list[dict] = []
+            if self.probe is not None:
+                try:
+                    meta = self.probe(inp, bool(cfg.get("removeNullCols")))
+                except Exception:  # noqa: BLE001 - degrade to schema-blind behavior
+                    meta = []
+            allcols = [m["name"] for m in meta]
+            types = {m["name"]: m.get("type", "string") for m in meta}
+            if not cols:
+                cols = allcols  # nothing selected -> cleanse everything (Alteryx 'All')
+            if not cols:
+                return f"SELECT * FROM ({inp})"
+
+            sql = f"SELECT * FROM ({inp})"
+            # 1) remove null ROWS (on ORIGINAL nulls, before any replacement — doc order)
+            rn = cfg.get("removeNullRows", "none")
+            scope = cols if cfg.get("columns") else (allcols or cols)
+            if rn in ("all", "any") and scope:
+                joiner = " AND " if rn == "all" else " OR "
+                conds = joiner.join(f"{q(c)} IS NULL" for c in scope)
+                sql = f"SELECT * FROM ({sql}) WHERE NOT ({conds})"
+            # 2) remove null COLUMNS (columns that are null in every row)
+            dropped: set[str] = set()
+            if cfg.get("removeNullCols") and meta:
+                dropped = {m["name"] for m in meta if (m.get("nonnull") or 0) == 0}
+                if dropped:
+                    sql = f"SELECT * EXCLUDE({', '.join(q(d) for d in sorted(dropped))}) FROM ({sql})"
+            # 3) per-column cleansing
+            NUMERIC = {"int", "float", "decimal"}
+            # Alteryx's exact punctuation set: ! " # $ % & ' ( ) * + , \ - . / : ; < = > ? @ [ ] ^ _ ` { | } ~
+            PUNCT = "[!\"#$%&''()*+,./:;<=>?@\\[\\]^_`{|}~\\\\-]"
+            reps = []
+            for c in cols:
+                if c in dropped:
+                    continue
+                t = types.get(c, "string" if not meta else types.get(c, "string"))
+                if meta and t in NUMERIC:
+                    if cfg.get("replaceZero", True):
+                        reps.append(f"COALESCE({q(c)}, 0) AS {q(c)}")
+                    continue  # string ops don't apply to numeric fields (type preserved)
+                e = f"CAST({q(c)} AS VARCHAR)"
+                if cfg.get("replaceNulls", True):
+                    e = f"COALESCE({e}, '')"
+                if cfg.get("tabsLinebreaks"):
+                    e = f"regexp_replace({e}, '\\s+', ' ', 'g')"
+                if cfg.get("removeLetters"):
+                    e = f"regexp_replace({e}, '\\p{{L}}', '', 'g')"  # incl. non-Latin letters
+                if cfg.get("removeNumbers"):
+                    e = f"regexp_replace({e}, '[0-9]', '', 'g')"
+                if cfg.get("removePunct"):
+                    e = f"regexp_replace({e}, '{PUNCT}', '', 'g')"
+                if cfg.get("allWhitespace"):
+                    e = f"regexp_replace({e}, '\\s', '', 'g')"
+                elif cfg.get("trim", True):
+                    e = f"trim({e})"
+                case = cfg.get("case", "none")
+                if case == "upper":
+                    e = f"upper({e})"
+                elif case == "lower":
+                    e = f"lower({e})"
+                elif case == "title":
+                    e = f"title_case({e})"  # UDF: DuckDB 1.1.3 has no initcap
+                if cfg.get("nullEmpty", False):  # Velocity extra: blanks -> NULL
+                    e = f"nullif(trim({e}), '')" if not cfg.get("trim", True) else f"nullif({e}, '')"
+                reps.append(f"{e} AS {q(c)}")
+            if reps:
+                sql = f"SELECT * REPLACE ({', '.join(reps)}) FROM ({sql})"
+            return sql
+
+        if tool == "velocity.generate":
+            target = cfg.get("target", "i")
+            init = float(cfg.get("init", 1) or 1)
+            to = float(cfg.get("to", 10) or 10)
+            step = float(cfg.get("step", 1) or 1)
+            srcs = self.inputs(node_id, "input")
+            seq = f"SELECT unnest(generate_series(CAST({init} AS BIGINT), CAST({to} AS BIGINT), CAST({step} AS BIGINT))) AS {q(target)}"
+            if srcs:
+                return f"SELECT * FROM ({self.sql_for(*srcs[0])}) CROSS JOIN ({seq})"
+            return seq
+
+        if tool == "velocity.multirow":
+            inp = self.one_input(node_id)
+            col = cfg.get("column")
+            op = cfg.get("op", "difference")
+            target = cfg.get("target", "MultiRow")
+            grp = cfg.get("groupBy") or []
+            part = f"PARTITION BY {', '.join(q(g) for g in grp)} " if grp else ""
+            win = f"{part}ORDER BY __rn"
+            base = f"SELECT *, row_number() OVER () AS __rn FROM ({inp})"
+            nc = numx(col)
+            if op == "running_sum":
+                expr = f"sum({nc}) OVER ({win} ROWS UNBOUNDED PRECEDING)"
+            elif op == "prev":
+                expr = f"lag({q(col)}) OVER ({win})"
+            elif op == "next":
+                expr = f"lead({q(col)}) OVER ({win})"
+            elif op == "pct_change":
+                expr = f"({nc} - lag({nc}) OVER ({win})) / nullif(lag({nc}) OVER ({win}), 0) * 100"
+            else:  # difference
+                expr = f"{nc} - lag({nc}) OVER ({win})"
+            return f"SELECT * EXCLUDE(__rn), ({expr}) AS {q(target)} FROM ({base})"
+
+        if tool == "velocity.datefilter":
+            inp = self.one_input(node_id)
+            col = q(cfg.get("column"))
+            frm = str(cfg.get("from", "")).replace("'", "''")
+            to = str(cfg.get("to", "")).replace("'", "''")
+            # format-aware, null-safe parse: blank / malformed / null -> NULL, which
+            # never satisfies a comparison, so those rows always route to the Out anchor.
+            dcol = date_parse(col, cfg.get("format"))
+            conds = []
+            if frm:
+                conds.append(f"{dcol} >= DATE '{frm}'")
+            if to:
+                conds.append(f"{dcol} <= DATE '{to}'")
+            cond = " AND ".join(conds) or "TRUE"
+            if anchor == "false":
+                return f"SELECT * FROM ({inp}) WHERE NOT COALESCE(({cond}), FALSE)"
+            return f"SELECT * FROM ({inp}) WHERE COALESCE(({cond}), FALSE)"
+
+        if tool == "velocity.datetimeparse":
+            inp = self.one_input(node_id)
+            col = cfg.get("column")
+            qc = q(col)
+            cv = f"CAST({qc} AS VARCHAR)"
+            direction = cfg.get("direction", "toDate")
+            custom = str(cfg.get("customFormat") or "").strip()
+            tgt = cfg.get("target") or col
+            if direction == "toString":
+                # Date/Time -> String: format a real date value into text (null-safe)
+                fmt = _rx_lit(alteryx_fmt(custom or "yyyy-MM-dd"))
+                expr = f"strftime(TRY_CAST({qc} AS TIMESTAMP), '{fmt}')"
+            elif custom:
+                # String -> Date with an explicit custom format (exact separators)
+                expr = f"try_strptime({cv}, '{_rx_lit(alteryx_fmt(custom))}')"
+            else:
+                # String -> Date with a preset layout (separator-tolerant, null-safe)
+                expr = date_parse(qc, cfg.get("format"))
+            if tgt == col:
+                return f"SELECT * REPLACE (({expr}) AS {qc}) FROM ({inp})"
+            return f"SELECT *, ({expr}) AS {q(tgt)} FROM ({inp})"
+
+        if tool == "velocity.texttocols":
+            inp = self.one_input(node_id)
+            col = q(cfg.get("column"))
+            cls = _delim_class(cfg.get("delimiter", ","))
+            arr = f"regexp_split_to_array(CAST({col} AS VARCHAR), '{cls}')"
+            if cfg.get("skipEmpty"):
+                arr = f"list_filter({arr}, x -> x <> '')"
+            if cfg.get("mode", "columns") == "rows":
+                return (f"SELECT * EXCLUDE(__u) REPLACE(__u AS {col}) "
+                        f"FROM (SELECT *, unnest({arr}) AS __u FROM ({inp}))")
+            n = max(1, int(cfg.get("numCols", 3) or 3))
+            root = cfg.get("rootName") or cfg.get("column")
+            delim0 = _sql_lit((_expand_delims(cfg.get("delimiter", ",")) or [","])[0])
+            leave = cfg.get("extra", "leaveLast") == "leaveLast"
+            base = f"SELECT *, {arr} AS __a FROM ({inp})"
+            parts = []
+            for i in range(1, n + 1):
+                expr = f"array_to_string(__a[{i}:], '{delim0}')" if (i == n and leave) else f"__a[{i}]"
+                parts.append(f"COALESCE({expr}, '') AS {q(f'{root}{i}')}")
+            return f"SELECT * EXCLUDE(__a), {', '.join(parts)} FROM ({base})"
+
+        if tool == "velocity.regex":
+            inp = self.one_input(node_id)
+            col = q(cfg.get("column"))
+            cv = f"CAST({col} AS VARCHAR)"
+            pat = _rx_lit(cfg.get("pattern", ""))
+            opt = ", 'i'" if cfg.get("icase", True) else ""
+            m = cfg.get("mode", "parse")
+            if m == "match":
+                name = cfg.get("matchName") or "Matched"
+                return (f"SELECT *, CASE WHEN regexp_matches({cv}, '{pat}'{opt}) "
+                        f"THEN 1 ELSE 0 END AS {q(name)} FROM ({inp})")
+            if m == "replace":
+                repl = _rx_lit(_dollar_to_backslash(cfg.get("replacement", "")))
+                flags = "g" + ("i" if cfg.get("icase", True) else "")
+                if cfg.get("copyUnmatched", True):
+                    new = f"regexp_replace({cv}, '{pat}', '{repl}', '{flags}')"
+                else:
+                    new = f"regexp_replace(regexp_extract({cv}, '{pat}', 0{opt}), '{pat}', '{repl}', '{flags}')"
+                return f"SELECT * REPLACE ({new} AS {col}) FROM ({inp})"
+            if m == "tokenize":
+                grp = 1 if _count_groups(cfg.get("pattern", "")) >= 1 else 0
+                allx = f"regexp_extract_all({cv}, '{pat}', {grp}{opt})"
+                if cfg.get("tokLayout", "columns") == "rows":
+                    return (f"SELECT * EXCLUDE(__u) REPLACE(__u AS {col}) "
+                            f"FROM (SELECT *, unnest({allx}) AS __u FROM ({inp}))")
+                n = max(1, int(cfg.get("numCols", 3) or 3))
+                root = cfg.get("rootName") or "Token"
+                base = f"SELECT *, {allx} AS __a FROM ({inp})"
+                parts = [f"__a[{i}] AS {q(f'{root}{i}')}" for i in range(1, n + 1)]
+                return f"SELECT * EXCLUDE(__a), {', '.join(parts)} FROM ({base})"
+            # parse: one column per capturing group, NULL when the row doesn't match
+            ng = max(1, _count_groups(cfg.get("pattern", "")))
+            root = cfg.get("rootName") or "RegExOut"
+            guard = f"regexp_matches({cv}, '{pat}'{opt})"
+            parts = [f"CASE WHEN {guard} THEN regexp_extract({cv}, '{pat}', {i}{opt}) "
+                     f"ELSE NULL END AS {q(f'{root}{i}')}" for i in range(1, ng + 1)]
+            return f"SELECT *, {', '.join(parts)} FROM ({inp})"
+
+        if tool == "velocity.jsonparse":
+            inp = self.one_input(node_id)
+            cv = f"CAST({q(cfg.get('column'))} AS VARCHAR)"
+            mode = cfg.get("mode", "flatten")
+            if mode == "path":
+                path = _sql_lit(cfg.get("path", "$") or "$")
+                # json_valid guard: malformed/blank JSON -> NULL instead of a hard error
+                return (f'SELECT *, CASE WHEN json_valid({cv}) THEN json_extract_string({cv}, \'{path}\') '
+                        f'ELSE NULL END AS "JSON_Value" FROM ({inp})')
+            base = f"SELECT *, unnest(json_flatten({cv})) AS __f FROM ({inp})"
+            cols = '__f.name AS "JSON_Name", __f.value AS "JSON_ValueString"'
+            if mode == "typed":
+                cols += (', TRY_CAST(__f.value AS BIGINT) AS "JSON_ValueInt"'
+                         ', TRY_CAST(__f.value AS DOUBLE) AS "JSON_ValueFloat"'
+                         ', TRY_CAST(__f.value AS BOOLEAN) AS "JSON_ValueBool"')
+            return f"SELECT * EXCLUDE(__f), {cols} FROM ({base})"
+
+        if tool == "velocity.xmlparse":
+            inp = self.one_input(node_id)
+            cv = f"CAST({q(cfg.get('column'))} AS VARCHAR)"
+            j = f"xml_to_json({cv})"
+            if cfg.get("mode", "flatten") == "path":
+                path = _sql_lit(cfg.get("path", "$") or "$")
+                return (f'SELECT *, CASE WHEN json_valid({j}) THEN json_extract_string({j}, \'{path}\') '
+                        f'ELSE NULL END AS "XML_Value" FROM ({inp})')
+            base = f"SELECT *, unnest(json_flatten({j})) AS __f FROM ({inp})"
+            return (f'SELECT * EXCLUDE(__f), __f.name AS "XML_Name", '
+                    f'__f.value AS "XML_ValueString" FROM ({base})')
+
+        if tool == "velocity.fixedwidth":
+            inp = self.one_input(node_id)
+            cv = f"CAST({q(cfg.get('column'))} AS VARCHAR)"
+            widths = [int(x) for x in str(cfg.get("spec", "")).replace(" ", "").split(",") if x.strip().lstrip("-").isdigit() and int(x) > 0]
+            if not widths:
+                return f"SELECT * FROM ({inp})"
+            pos, parts = 1, []
+            for i, w in enumerate(widths):
+                parts.append(f"trim(substr({cv}, {pos}, {w})) AS {q(f'F{i + 1}')}")
+                pos += w
+            return f"SELECT *, {', '.join(parts)} FROM ({inp})"
+
+        if tool == "velocity.typeconv":
+            inp = self.one_input(node_id)
+            col = cfg.get("column")
+            typ = sqltype(cfg.get("type", "string"))
+            if anchor == "error":
+                return f"SELECT * FROM ({inp}) WHERE {q(col)} IS NOT NULL AND TRY_CAST({q(col)} AS {typ}) IS NULL"
+            return f"SELECT * REPLACE (TRY_CAST({q(col)} AS {typ}) AS {q(col)}) FROM ({inp})"
+
+        if tool == "velocity.oversample":
+            inp = self.one_input(node_id)
+            c = q(cfg.get("column"))
+            return (
+                f"WITH t AS ({inp}), cc AS (SELECT {c} AS __cls, count(*) AS __n FROM t GROUP BY 1), "
+                "mx AS (SELECT max(__n) AS __m FROM cc) "
+                f"SELECT t.* FROM t JOIN cc ON t.{c} IS NOT DISTINCT FROM cc.__cls CROSS JOIN mx, "
+                "generate_series(1, CAST(ceil(mx.__m::DOUBLE / cc.__n) AS BIGINT)) AS g(k)"
+            )
+
+        # ------------------------- Data Quality -------------------------
+        if tool in ("velocity.validate", "velocity.nullcheck", "velocity.rangecheck",
+                    "velocity.patterncheck", "velocity.uniquekey"):
+            inp = self.one_input(node_id)
+            if tool == "velocity.uniquekey":
+                keys = cfg.get("keys") or []
+                part = ", ".join(q(k) for k in keys) if keys else "1"
+                op = "= 1" if anchor != "reject" else "> 1"
+                return f"SELECT * FROM ({inp}) QUALIFY count(*) OVER (PARTITION BY {part}) {op}"
+            cond = self._dq_cond(tool, cfg)
+            if anchor == "reject":
+                return f"SELECT * FROM ({inp}) WHERE NOT COALESCE(({cond}), FALSE)"
+            return f"SELECT * FROM ({inp}) WHERE COALESCE(({cond}), FALSE)"
+
+        if tool == "velocity.split":
+            inp = self.one_input(node_id)
+            pct = float(cfg.get("pct", 80) or 80)
+            seed = int(cfg.get("seed", 42) or 42)
+            # deterministic, seeded partition: train and test are disjoint and cover the input
+            base = f"SELECT *, (abs(hash(CAST(__rn AS VARCHAR) || '{seed}')) % 100) AS __b FROM (SELECT *, row_number() OVER () AS __rn FROM ({inp}))"
+            where = f"__b >= {pct}" if anchor == "test" else f"__b < {pct}"
+            return f"SELECT * EXCLUDE(__rn, __b) FROM ({base}) WHERE {where}"
+
+        if tool.startswith("velocity.indb."):
+            # In-DB chains execute on the REMOTE database (SQL pushdown). The backend
+            # composes + runs the remote SQL and materializes the result as a temp
+            # view (see register_indb in main.py); the DuckDB plan just reads it.
+            if tool == "velocity.indb.write":
+                raise CompileError("In-DB Write is a terminal tool — use its 'Write to database' button.")
+            return f'SELECT * FROM "{safe_ident("indbout_", node_id)}"'
+
+        # ------------------------ Predictive / Time Series ------------------------
+        if tool in ("velocity.linreg", "velocity.logreg", "velocity.dtree", "velocity.rforest",
+                    "velocity.gbm", "velocity.ets", "velocity.arima"):
+            # Models are trained in Python (sklearn/statsmodels) and materialized as
+            # temp views by register_predictive in main.py; the plan just reads them.
+            suffix = "report" if anchor in ("report", "r") else "model"
+            return f'SELECT * FROM "{safe_ident("pd_", node_id)}_{suffix}"'
+        if tool in ("velocity.score", "velocity.tsforecast"):
+            return f'SELECT * FROM "{safe_ident("pd_", node_id)}_output"'
+        if tool == "velocity.crossval":
+            suffix = "fits" if anchor in ("fits", "f") else "data"
+            return f'SELECT * FROM "{safe_ident("pd_", node_id)}_{suffix}"'
+        if tool == "velocity.modelcompare":
+            suffix = "preds" if anchor in ("preds", "p") else "errors"
+            return f'SELECT * FROM "{safe_ident("pd_", node_id)}_{suffix}"'
+        if tool == "velocity.tscompare":
+            suffix = "detail" if anchor in ("detail", "t") else "output"
+            return f'SELECT * FROM "{safe_ident("pd_", node_id)}_{suffix}"'
+
+        # ------------------------- Data Investigation -------------------------
+        if tool == "velocity.fieldsummary":
+            # Alteryx Field Summary: per-field descriptive stats + Remarks recommendations.
+            # Schema-free long-form pipeline (COLUMNS(*) + UNPIVOT) instead of SUMMARIZE:
+            # -> EXACT distinct counts (SUMMARIZE's approx_unique is 10-30% off) and
+            # -> robust to exotic column types (SUMMARIZE crashes on TIME).
+            inp = self.one_input(node_id)
+            return (
+                f"WITH __src AS (SELECT *, row_number() OVER () AS __vrn FROM ({inp})), "
+                "__tot AS (SELECT count(*) AS N FROM __src), "
+                "__seed AS (SELECT row_number() OVER () AS __ord, field, CAST(cnt AS BIGINT) AS nonnull "
+                "FROM (UNPIVOT (SELECT count(COLUMNS(* EXCLUDE __vrn)) FROM __src) ON COLUMNS(*) INTO NAME field VALUE cnt)), "
+                "__sv AS (SELECT __vrn, CAST(COLUMNS(* EXCLUDE __vrn) AS VARCHAR) FROM __src), "
+                "__lv AS (UNPIVOT __sv ON COLUMNS(* EXCLUDE __vrn) INTO NAME field VALUE sval), "
+                "__nv AS (SELECT field, sval, TRY_CAST(regexp_replace(sval, '[$,€£₹\\s]', '', 'g') AS DOUBLE) AS nval FROM __lv), "
+                "__agg AS (SELECT field, count(DISTINCT sval) AS uq, min(sval) AS mns, max(sval) AS mxs, "
+                "avg(nval) AS mean, stddev_samp(nval) AS sd, median(nval) AS med, "
+                "min(nval) AS mnn, max(nval) AS mxn, count(nval) AS numn FROM __nv GROUP BY field) "
+                'SELECT s.field AS "Field", '
+                "CASE WHEN s.nonnull = 0 THEN 'empty' WHEN a.numn = s.nonnull THEN 'numeric' ELSE 'text' END AS \"Type\", "
+                '(SELECT N FROM __tot) AS "Count", '
+                'round(100.0 * (1 - s.nonnull * 1.0 / nullif((SELECT N FROM __tot), 0)), 2) AS "PercentMissing", '
+                'COALESCE(a.uq, 0) AS "UniqueValues", '
+                'COALESCE(CAST(a.mnn AS VARCHAR), a.mns) AS "Min", COALESCE(CAST(a.mxn AS VARCHAR), a.mxs) AS "Max", '
+                'round(a.mean, 4) AS "Mean", round(a.sd, 4) AS "StdDev", round(a.med, 4) AS "Median", '
+                "CASE WHEN s.nonnull * 2 < (SELECT N FROM __tot) THEN 'More than half missing — consider dropping or imputing' "
+                "WHEN COALESCE(a.uq, 0) <= 1 THEN 'Constant column — no analytic value' "
+                "WHEN COALESCE(a.uq, 0) >= (SELECT N FROM __tot) AND (SELECT N FROM __tot) > 10 THEN 'Unique per row — likely an identifier' "
+                "WHEN s.nonnull < (SELECT N FROM __tot) THEN 'Has missing values' ELSE '' END AS \"Remarks\" "
+                "FROM __seed s LEFT JOIN __agg a USING(field) ORDER BY s.__ord"
+            )
+
+        if tool == "velocity.frequency":
+            # Alteryx Frequency Table: Field_Name/Field_Value/Frequency/Percent/CumFreq/CumPercent
+            inp = self.one_input(node_id)
+            cols = cfg.get("columns") or ([cfg["column"]] if cfg.get("column") else [])
+            if not cols:
+                raise CompileError("Frequency Table: pick at least one column.")
+            parts = [
+                f"SELECT '{str(c).replace(chr(39), chr(39)*2)}' AS \"Field_Name\", "
+                f"CAST({q(c)} AS VARCHAR) AS \"Field_Value\", count(*) AS \"Frequency\" "
+                f"FROM ({inp}) GROUP BY 2"
+                for c in cols
+            ]
+            base = " UNION ALL ".join(parts)
+            return (
+                'SELECT "Field_Name", "Field_Value", "Frequency", '
+                'round("Frequency" * 100.0 / sum("Frequency") OVER (PARTITION BY "Field_Name"), 2) AS "Percent", '
+                'sum("Frequency") OVER (PARTITION BY "Field_Name" ORDER BY "Frequency" DESC, "Field_Value" '
+                'ROWS UNBOUNDED PRECEDING) AS "Cumulative_Frequency", '
+                'round(sum("Frequency") OVER (PARTITION BY "Field_Name" ORDER BY "Frequency" DESC, "Field_Value" '
+                'ROWS UNBOUNDED PRECEDING) * 100.0 / sum("Frequency") OVER (PARTITION BY "Field_Name"), 2) AS "Cumulative_Percent" '
+                f'FROM ({base}) ORDER BY "Field_Name", "Frequency" DESC, "Field_Value"'
+            )
+
+        if tool == "velocity.contingency":
+            # Alteryx Contingency Table: cross-tab with Percent / RowPercent / ColPercent,
+            # plus a 'stats' anchor carrying the chi-squared statistic and df.
+            inp = self.one_input(node_id)
+            a, b = cfg.get("a"), cfg.get("b")
+            if not a or not b:
+                raise CompileError("Contingency Table: pick two columns.")
+            # NULL keys become the explicit '(null)' category — otherwise NULL breaks the
+            # equality joins in the chi-squared grid and silently distorts the statistic.
+            ct = (f"SELECT COALESCE(CAST({q(a)} AS VARCHAR), '(null)') AS A, "
+                  f"COALESCE(CAST({q(b)} AS VARCHAR), '(null)') AS B, "
+                  f"count(*) AS F FROM ({inp}) GROUP BY 1, 2")
+            if anchor == "stats":
+                # chi2 over the FULL grid (missing combos = 0 observed, expected > 0)
+                return (
+                    f"WITH ct AS ({ct}), "
+                    "rt AS (SELECT A, sum(F) AS ra FROM ct GROUP BY A), "
+                    "cl AS (SELECT B, sum(F) AS cb FROM ct GROUP BY B), "
+                    "n AS (SELECT sum(F) AS N FROM ct), "
+                    "grid AS (SELECT rt.A, cl.B, rt.ra, cl.cb, COALESCE(ct.F, 0) AS F "
+                    "FROM rt CROSS JOIN cl LEFT JOIN ct ON ct.A = rt.A AND ct.B = cl.B) "
+                    'SELECT round(sum(pow(F - (ra * cb * 1.0 / N), 2) / (ra * cb * 1.0 / N)), 4) AS "ChiSquared", '
+                    '(SELECT (count(DISTINCT A) - 1) * (count(DISTINCT B) - 1) FROM ct) AS "DegreesOfFreedom", '
+                    '(SELECT N FROM n) AS "N" '
+                    "FROM grid, n GROUP BY N"
+                )
+            return (
+                f"WITH ct AS ({ct}) "
+                f'SELECT A AS {q(a)}, B AS {q(b)}, F AS "Frequency", '
+                'round(F * 100.0 / sum(F) OVER (), 2) AS "Percent", '
+                'round(F * 100.0 / sum(F) OVER (PARTITION BY A), 2) AS "RowPercent", '
+                'round(F * 100.0 / sum(F) OVER (PARTITION BY B), 2) AS "ColPercent" '
+                "FROM ct ORDER BY 1, 2"
+            )
+
+        if tool in ("velocity.correlation", "velocity.association"):
+            inp = self.one_input(node_id)
+            cols = cfg.get("columns") or []
+            if len(cols) < 2:
+                raise CompileError("Pick at least two numeric columns to correlate.")
+            method = cfg.get("method", "pearson")
+            if method == "spearman":
+                ranked = ", ".join(f"rank() OVER (ORDER BY {numx(c)}) AS {q('r_' + str(c))}" for c in cols)
+                src = f"SELECT {ranked} FROM ({inp})"
+                cexpr = lambda x, y: f"corr({q('r_' + str(x))}, {q('r_' + str(y))})"  # noqa: E731
+            else:
+                src = f"SELECT * FROM ({inp})"
+                cexpr = lambda x, y: f"corr({numx(x)}, {numx(y)})"  # noqa: E731
+            if tool == "velocity.association":
+                # long-form pairs sorted by |correlation| — 'which fields move together?'
+                target = cfg.get("target")
+                pairs = []
+                for i, x in enumerate(cols):
+                    for y_ in cols[i + 1:]:
+                        if target and target not in (x, y_):
+                            continue
+                        lit_x = str(x).replace("'", "''")
+                        lit_y = str(y_).replace("'", "''")
+                        pairs.append(f"SELECT '{lit_x}' AS \"FieldA\", '{lit_y}' AS \"FieldB\", "
+                                     f"round({cexpr(x, y_)}, 4) AS \"Correlation\" FROM ({src})")
+                if not pairs:
+                    raise CompileError("Association Analysis: no valid column pairs.")
+                return ("SELECT *, abs(\"Correlation\") AS \"Strength\" FROM ("
+                        + " UNION ALL ".join(pairs) + ') ORDER BY "Strength" DESC NULLS LAST')
+            # correlation MATRIX (wide, Alteryx Pearson/Spearman style)
+            rows_sql = []
+            for i, x in enumerate(cols):
+                cells = ", ".join(f"round({cexpr(x, y_)}, 4) AS {q(y_)}" for y_ in cols)
+                lit = str(x).replace("'", "''")
+                rows_sql.append(f"SELECT {i} AS __o, '{lit}' AS \"Field\", {cells} FROM ({src})")
+            return f"SELECT * EXCLUDE(__o) FROM ({' UNION ALL '.join(rows_sql)}) ORDER BY __o"
+
+        if tool == "velocity.histogram":
+            inp = self.one_input(node_id)
+            col = cfg.get("column")
+            if not col:
+                raise CompileError("Histogram: pick a numeric column.")
+            bins = max(2, min(200, int(cfg.get("bins", 20) or 20)))
+            nx = numx(col)
+            return (
+                f"WITH v AS (SELECT {nx} AS x FROM ({inp}) WHERE {nx} IS NOT NULL), "
+                "b AS (SELECT min(x) AS lo, max(x) AS hi, count(*) AS nv FROM v), "
+                f"binned AS (SELECT least({bins - 1}, greatest(0, "
+                f"CAST(floor((x - lo) / (CASE WHEN hi = lo THEN 1 ELSE hi - lo END) * {bins}) AS INT))) AS bin "
+                "FROM v, b), "
+                "g AS (SELECT bin, count(*) AS c FROM binned GROUP BY bin), "
+                f"allbins AS (SELECT unnest(generate_series(0, {bins - 1})) AS bin) "
+                f'SELECT ab.bin + 1 AS "Bin", '
+                f'round(lo + (hi - lo) * ab.bin / {bins}.0, 4) AS "BinStart", '
+                f'round(lo + (hi - lo) * (ab.bin + 1) / {bins}.0, 4) AS "BinEnd", '
+                'COALESCE(g.c, 0) AS "Count", '
+                'round(COALESCE(g.c, 0) * 100.0 / nullif(b.nv, 0), 2) AS "Percent" '
+                "FROM allbins ab LEFT JOIN g USING(bin) CROSS JOIN b "
+                "WHERE b.nv > 0 ORDER BY ab.bin"
+            )
+
+        if tool == "velocity.distribution":
+            inp = self.one_input(node_id)
+            col = cfg.get("column")
+            if not col:
+                raise CompileError("Distribution Analysis: pick a numeric column.")
+            nx = numx(col)
+            stats = [
+                ("Count", f"count({nx})"), ("Mean", f"round(avg({nx}), 4)"),
+                ("Median", f"round(median({nx}), 4)"), ("StdDev", f"round(stddev_samp({nx}), 4)"),
+                ("Skewness", f"round(skewness({nx}), 4)"), ("Kurtosis", f"round(kurtosis({nx}), 4)"),
+                ("Min", f"round(min({nx}), 4)"), ("P05", f"round(quantile_cont({nx}, 0.05), 4)"),
+                ("Q1", f"round(quantile_cont({nx}, 0.25), 4)"), ("Q3", f"round(quantile_cont({nx}, 0.75), 4)"),
+                ("P95", f"round(quantile_cont({nx}, 0.95), 4)"), ("Max", f"round(max({nx}), 4)"),
+            ]
+            parts = [f"SELECT {i} AS __o, '{name}' AS \"Statistic\", CAST({expr} AS DOUBLE) AS \"Value\" FROM ({inp})"
+                     for i, (name, expr) in enumerate(stats)]
+            return f"SELECT * EXCLUDE(__o) FROM ({' UNION ALL '.join(parts)}) ORDER BY __o"
+
+        if tool == "velocity.scatterplot":
+            # data passthrough — the preview shows the scatter via the chart engine
+            return f"SELECT * FROM ({self.one_input(node_id)})"
+
+        if tool == "velocity.dqprofile":
+            # per-column data-quality profile (one row per field): type, min/max,
+            # approx distinct, avg/std, quartiles, count, null %.
+            return f"SELECT * FROM (SUMMARIZE {self.one_input(node_id)})"
+
+        if tool == "velocity.schemaguard":
+            # pass rows through, but hard-fail with a clear binder error if a required
+            # column is missing (a schema gatekeeper, like Alteryx's Test tool).
+            inp = self.one_input(node_id)
+            req = cfg.get("columns") or []
+            if not req:
+                return f"SELECT * FROM ({inp})"
+            checks = " AND ".join(f"({q(c)} IS NOT DISTINCT FROM {q(c)})" for c in req)
+            return f"SELECT * FROM ({inp}) WHERE {checks}"
+
+        # default: pass-through the first input if any
+        srcs = self.inputs(node_id, "input")
+        if srcs:
+            return f"SELECT * FROM ({self.sql_for(*srcs[0])})"
+        raise CompileError(f"Tool '{tool}' is not supported by the SQL engine yet")
+
+    def _dq_cond(self, tool: str, cfg: dict) -> str:
+        if tool == "velocity.validate":
+            return vel_to_sql(cfg.get("expression", "TRUE"))
+        if tool == "velocity.nullcheck":
+            cols = cfg.get("columns") or []
+            # Real-world "missing" is usually an EMPTY STRING, not SQL NULL (Excel
+            # blanks ingest as ''). Default: blanks count as null. Toggle off via
+            # blanksAsNull=false for strict SQL-NULL-only checking.
+            if cfg.get("blanksAsNull", True):
+                cond = lambda c: f"({q(c)} IS NOT NULL AND trim(CAST({q(c)} AS VARCHAR)) <> '')"  # noqa: E731
+            else:
+                cond = lambda c: f"{q(c)} IS NOT NULL"  # noqa: E731
+            return " AND ".join(cond(c) for c in cols) or "TRUE"
+        if tool == "velocity.rangecheck":
+            # numx coerces money/format/string-numeric to DOUBLE (non-numeric -> NULL,
+            # which routes to reject) so it never crashes on a VARCHAR column.
+            col = numx(cfg.get("column"))
+
+            def _num(x):
+                try:
+                    return float(x)
+                except (TypeError, ValueError):
+                    return None
+            mn, mx = _num(cfg.get("min")), _num(cfg.get("max"))
+            parts = []
+            if mn is not None:
+                parts.append(f"{col} >= {mn}")
+            if mx is not None:
+                parts.append(f"{col} <= {mx}")
+            return " AND ".join(parts) or "TRUE"
+        if tool == "velocity.patterncheck":
+            col = q(cfg.get("column"))
+            pat = str(cfg.get("pattern", "")).replace("'", "''")
+            # smart text cast: an integral DOUBLE (e.g. Order No 1002051347.0) casts
+            # to '1002051347.0' and would fail digit patterns — strip the '.0' tail.
+            txt = f"regexp_replace(CAST({col} AS VARCHAR), '\\.0$', '')"
+            return f"regexp_matches({txt}, '{pat}')"
+        return "TRUE"
+
+    def _filter_cond(self, cfg: dict) -> str:
+        if cfg.get("mode") == "basic":
+            col = q(cfg.get("column"))
+            op = cfg.get("op", "==")
+            val = cfg.get("value", "")
+            sval = str(val).replace("'", "''")
+            simple = {
+                "is null": f"{col} IS NULL",
+                "not null": f"{col} IS NOT NULL",
+                "is empty": f"({col} IS NULL OR CAST({col} AS VARCHAR) = '')",
+                "is not empty": f"({col} IS NOT NULL AND CAST({col} AS VARCHAR) <> '')",
+                "is true": f"{col} = TRUE",
+                "is false": f"{col} = FALSE",
+                "contains": f"contains(CAST({col} AS VARCHAR), '{sval}')",
+                "not contains": f"NOT contains(CAST({col} AS VARCHAR), '{sval}')",
+                "comes before": f"CAST({col} AS VARCHAR) < '{sval}'",
+                "comes after": f"CAST({col} AS VARCHAR) > '{sval}'",
+            }
+            if op in simple:
+                return simple[op]
+            sqlop = {"==": "=", "!=": "<>"}.get(op, op)
+            try:
+                float(val)
+                lit = str(val)
+            except (TypeError, ValueError):
+                lit = f"'{sval}'"
+            return f"{col} {sqlop} {lit}"
+        return vel_to_sql(cfg.get("expression", "TRUE"))
+
+
+def compile_workflow(workflow: dict, node_id: str, anchor: str, resolve_source: Callable[[str], str],
+                     probe: "Callable[[str, bool], list[dict]] | None" = None) -> str:
+    return Compiler(workflow, resolve_source, probe).sql_for(node_id, anchor)

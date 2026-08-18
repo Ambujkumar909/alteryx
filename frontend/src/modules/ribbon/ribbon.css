@@ -138,3 +138,50 @@
   font-size: var(--fs-12);
   padding: var(--sp-3);
 }
+
+/* ---------------- short viewports ----------------
+   The ribbon is fixed furniture; the canvas is the workspace. Reclaim height by
+   tightening the tiles — but never below what a two-line tool name needs, or the
+   labels clip mid-word. Sizes below come from the measured tile box (34px icon +
+   gap + two 10.5px lines + padding = 65px, plus 12px rail padding = 77px). */
+@media (max-height: 780px) {
+  :root {
+    --ribbon-h: 112px;
+  }
+  /* The rail still scrolls by wheel and drag; its scrollbar was eating 10px of
+     the very height we are trying to reclaim. */
+  .v-ribbon-tools {
+    scrollbar-width: none;
+  }
+  .v-ribbon-tools::-webkit-scrollbar {
+    height: 0;
+  }
+  .v-ribbon-tools {
+    padding-top: 6px;
+    padding-bottom: 6px;
+  }
+  .v-tile {
+    gap: 3px;
+    padding: 2px 2px;
+  }
+  .v-tile-name {
+    font-size: 10.5px;
+    line-height: 1.15;
+  }
+  .v-tile-ico {
+    width: 34px;
+    height: 34px;
+  }
+}
+@media (max-height: 660px) {
+  :root {
+    --ribbon-h: 104px;
+  }
+  .v-tile-ico {
+    width: 28px;
+    height: 28px;
+  }
+  .v-tile-name {
+    font-size: 10px;
+  }
+}

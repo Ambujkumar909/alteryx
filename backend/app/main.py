@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import uuid
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
@@ -959,19 +960,40 @@ def ingest_excel(
             data_rows = rows
             raw_names = [f"F{i + 1}" for i in range(width)]
 
+    # Excel headers authored on Windows carry \r\n inside the cell; Alteryx (and
+    # openpyxl) normalise those to \n, and the .yxmd formulas reference the
+    # column as [Reward\nTotal]. Without this, every multi-line header in the
+    # D'Decor workbooks fails to bind.
+    raw_names = [n.replace("\r\n", "\n").replace("\r", "\n") for n in raw_names]
     names = _dedupe_names(raw_names)
 
     cols: list[list[Any]] = [[] for _ in range(width)]
     for r in data_rows:
         for i in range(width):
-            cols[i].append(r[i] if i < len(r) else None)
+            v = r[i] if i < len(r) else None
+            # A blank Excel cell reads as Null in Alteryx; calamine hands us ''.
+            if isinstance(v, str):
+                if v == "":
+                    v = None
+                elif "\r" in v:
+                    # XML line-ending normalisation: a conformant parser (Excel,
+                    # Alteryx, openpyxl) reads raw CR/CRLF in sharedStrings as
+                    # \n; calamine keeps the raw bytes. Same rule as headers.
+                    v = v.replace("\r\n", "\n").replace("\r", "\n")
+            cols[i].append(v)
 
     arrays = []
     for i in range(width):
         try:
             arrays.append(pa.array(cols[i]))
         except (pa.ArrowInvalid, pa.ArrowTypeError):
-            arrays.append(pa.array([None if v is None else str(v) for v in cols[i]]))
+            def _s(v):
+                if v is None:
+                    return None
+                if isinstance(v, float) and v.is_integer():
+                    return str(int(v))          # Alteryx shows 0, not 0.0
+                return str(v)
+            arrays.append(pa.array([_s(v) for v in cols[i]]))
     table = pa.table(arrays, names=names)
     pq.write_table(table, str(parquet_path))
     return sheet_names
@@ -1003,6 +1025,27 @@ def health() -> dict[str, Any]:
 @app.get("/api/datasets")
 def list_datasets() -> list[DatasetInfo]:
     return [_dataset_info(k, v) for k, v in CATALOG.items()]
+
+
+@app.post("/api/import/yxmd")
+async def import_yxmd(file: UploadFile = File(...),
+                      macros: list[UploadFile] = File(default=[])) -> dict[str, Any]:
+    """Import an Alteryx Designer workflow (.yxmd) as a Velocity workflow.
+
+    Returns the translated graph plus `issues` (what could not be represented)
+    and `unresolvedInputs` (file-backed tools whose original path must be bound
+    to an uploaded dataset before the workflow can run)."""
+    from . import yxmd
+    raw = await file.read()
+    try:
+        mac = {m.filename: await m.read() for m in (macros or []) if m.filename}
+        wf = yxmd.convert(raw, mac)
+    except yxmd.UnsafeDocument as e:
+        raise HTTPException(400, str(e)) from e
+    except ET.ParseError as e:
+        raise HTTPException(400, f"Not a readable Alteryx workflow: {e}") from e
+    wf["name"] = (file.filename or "imported").rsplit(".", 1)[0]
+    return wf
 
 
 @app.post("/api/datasets", response_model=DatasetInfo)
@@ -1560,10 +1603,44 @@ class RunRequest(BaseModel):
     limit: int = 200
 
 
+def _expand_batch_macros(c: duckdb.DuckDBPyConnection, workflow: dict) -> dict:
+    """Materialise every batch macro: one copy of its body per control value.
+
+    The control values are DATA, so this cannot happen at import time — the branch
+    feeding the macro's control anchor has to be executed first."""
+    from . import macros as _macros
+    if not any(n.get("toolId") == "velocity.batchmacro" for n in workflow.get("nodes", [])):
+        return workflow
+    nodes = {n["id"]: n for n in workflow["nodes"]}
+
+    def values(mid: str) -> list:
+        cfg = nodes[mid].get("config") or {}
+        src = cfg.get("controlFrom")
+        if not src:
+            return []
+        try:
+            sql = compile_workflow(workflow, src, "output",
+                                   lambda x: view_name(x.replace("upload:", "")),
+                                   probe=_make_probe(c))
+            rows = c.execute(f"SELECT * FROM ({sql}) _cp").arrow().to_pylist()
+        except Exception:  # noqa: BLE001 - a dead control branch yields no iterations
+            return []
+        field = cfg.get("controlField")
+        out = []
+        for r in rows:
+            v = r.get(field) if field else (list(r.values())[0] if r else None)
+            if v is not None and v not in out:
+                out.append(v)
+        return out
+
+    return _macros.expand_batches(workflow, values)
+
+
 @app.post("/api/run")
 def run(req: RunRequest) -> dict[str, Any]:
     c = con()
     register_views(c, _wf_ids(req.workflow))
+    req.workflow = _expand_batch_macros(c, req.workflow)
     register_makegroups(c, req.workflow)
     try:
         register_indb(c, req.workflow, req.nodeId)
@@ -1639,14 +1716,57 @@ class RenderRequest(BaseModel):
     format: str = "json"   # json | zip | pdf  (grouped pdf -> zip of PDFs)
 
 
+def nodes_of(workflow: dict) -> dict:
+    return {n["id"]: n for n in workflow.get("nodes", [])}
+
+
+def _group_scoped(workflow: dict, gfield: str, gval: "str | None") -> dict:
+    """A copy of the workflow with the group filter pushed down to every SOURCE.
+
+    Filtering the FINAL query only works when the group column survives to the end.
+    It routinely does not — an Arrange that keeps no key fields drops it — and the
+    report would then show every group's rows on every document. Pushing the filter
+    onto the inputs scopes the whole chain, which is what Alteryx's per-record model
+    does implicitly."""
+    nodes = [dict(n) for n in workflow.get("nodes", [])]
+    edges = [dict(e) for e in workflow.get("edges", [])]
+    lit = "NULL" if gval is None else '"' + str(gval).replace('"', '""') + '"'
+    op = "IsNull" if gval is None else "="
+    added = 0
+    for n in list(nodes):
+        if n.get("toolId") not in ("velocity.input", "velocity.dbinput", "velocity.directory",
+                                   "velocity.s3input", "velocity.restinput", "velocity.deltaread"):
+            continue
+        gate = f"__grp_{n['id']}"
+        expr = (f'ISNULL([{gfield}])' if gval is None
+                else f'[{gfield}] = {lit}')
+        nodes.append({"id": gate, "toolId": "velocity.filter",
+                      "config": {"mode": "expression", "expression": expr}})
+        for e in edges:
+            if e["source"] == n["id"]:
+                e["source"] = gate
+        edges.append({"source": n["id"], "target": gate,
+                      "sourceAnchor": "output", "targetAnchor": "input"})
+        # rewire: everything that read the source now reads the gate's True branch
+        for e in edges:
+            if e["source"] == gate and e["target"] != gate:
+                e["sourceAnchor"] = "true"
+        added += 1
+    _ = op, added
+    return {"nodes": nodes, "edges": edges}
+
+
 def _report_exec(c: duckdb.DuckDBPyConnection, workflow: dict,
                  gfield: "str | None" = None, gval: "str | None" = None):
     """exec_sql closure for the report builder: compile a node and fetch rows.
     With (gfield, gval) every fetch is filtered to that group — the mechanism
     behind Alteryx's 'Group Data Into Separate Reports' — applied only when the
     node actually exposes the column."""
+    scoped = _group_scoped(workflow, gfield, gval) if gfield else workflow
+
     def exec_sql(nid: str, anchor: str, limit: int):
-        sql = compile_workflow(workflow, nid, anchor, lambda s: view_name(s.replace("upload:", "")), probe=_make_probe(c))
+        resolve = lambda s: view_name(s.replace("upload:", ""))     # noqa: E731
+        sql = compile_workflow(workflow, nid, anchor, resolve, probe=_make_probe(c))
         if gfield:
             try:
                 cols0 = [f.name for f in c.execute(f"SELECT * FROM ({sql}) _g LIMIT 0").arrow().schema]
@@ -1659,11 +1779,23 @@ def _report_exec(c: duckdb.DuckDBPyConnection, workflow: dict,
                 else:
                     lit = str(gval).replace("'", "''")
                     sql = f"SELECT * FROM ({sql}) _g WHERE CAST({qf} AS VARCHAR) = '{lit}'"
+            else:
+                # The group column did not survive this branch — an Arrange that
+                # keeps no key fields drops it. Recompile against a copy of the
+                # workflow whose SOURCES are gated, so the whole chain is scoped.
+                try:
+                    sql = compile_workflow(scoped, nid, anchor, resolve, probe=_make_probe(c))
+                except (CompileError, VelError):
+                    pass                    # branch cannot be scoped; leave as-is
         arr = c.execute(f"SELECT * FROM ({sql}) _q LIMIT {int(limit)}").arrow()
         cols = [f.name for f in arr.schema]
         data = {f.name: arr.column(i).to_pylist() for i, f in enumerate(arr.schema)}
         rows = [{k: _jsonable(data[k][r]) for k in cols} for r in range(arr.num_rows)]
         return cols, rows
+
+    # A Layout in 'All Records Combined' mode needs the unscoped stream; hand it a
+    # sibling closure rather than threading a flag through every caller.
+    exec_sql.unscoped = _report_exec(c, workflow) if gfield else exec_sql  # type: ignore[attr-defined]
     return exec_sql
 
 
@@ -1761,8 +1893,9 @@ def render_report(req: RenderRequest):
         register_makegroups(c, req.workflow)
         register_indb(c, req.workflow, req.nodeId)
         register_predictive(c, req.workflow, req.nodeId)
+        page = node_cfg                     # Render tool's own paper size / margins
         if not gby:
-            html_doc = report.render_document(req.nodeId, req.workflow, _report_exec(c, req.workflow), req.title)
+            html_doc = report.render_document(req.nodeId, req.workflow, _report_exec(c, req.workflow), req.title, page)
         else:
             groups = _report_groups(c, req.workflow, req.nodeId, gby)
             docs = []
@@ -1770,7 +1903,7 @@ def render_report(req: RenderRequest):
                 label = "(null)" if gv is None else str(gv)
                 title = f"{req.title or 'Velocity Report'} — {label}"
                 html_g = report.render_document(
-                    req.nodeId, req.workflow, _report_exec(c, req.workflow, gby, gv), title)
+                    req.nodeId, req.workflow, _report_exec(c, req.workflow, gby, gv), title, page)
                 docs.append({"group": label, "name": _safe_filename(label, "html"), "html": html_g})
     except (CompileError, VelError) as e:
         raise HTTPException(400, str(e)) from e
@@ -1924,7 +2057,8 @@ def email_report(req: EmailRequest) -> dict[str, Any]:
                     continue
                 subject = report.substitute(subject_tpl, ctx)
                 html_doc = report.render_document(
-                    req.nodeId, req.workflow, _report_exec(c, req.workflow, gby, gv), subject)
+                    req.nodeId, req.workflow, _report_exec(c, req.workflow, gby, gv), subject,
+                    nodes_of(req.workflow).get(req.nodeId, {}).get("config") or {})
                 item = {"group": label, "to": to, "subject": subject, "html": html_doc,
                         "attach_name": "", "attach_bytes": b"", "attach_type": ""}
                 if attach_report:
@@ -1942,7 +2076,8 @@ def email_report(req: EmailRequest) -> dict[str, Any]:
             to = (req.to or cfg.get("to") or "").strip()
             if not to:
                 raise HTTPException(400, "Set a To address.")
-            html_doc = report.render_document(req.nodeId, req.workflow, _report_exec(c, req.workflow), subject_tpl)
+            html_doc = report.render_document(req.nodeId, req.workflow, _report_exec(c, req.workflow), subject_tpl,
+                                              nodes_of(req.workflow).get(req.nodeId, {}).get("config") or {})
             item = {"group": "", "to": to, "subject": subject_tpl, "html": html_doc,
                     "attach_name": "", "attach_bytes": b"", "attach_type": ""}
             if attach_report:
@@ -2055,6 +2190,7 @@ def profile(req: RunRequest) -> dict[str, Any]:
     and a numeric histogram."""
     c = con()
     register_views(c, _wf_ids(req.workflow))
+    req.workflow = _expand_batch_macros(c, req.workflow)
     register_makegroups(c, req.workflow)
     try:
         register_indb(c, req.workflow, req.nodeId)

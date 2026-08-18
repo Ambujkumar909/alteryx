@@ -7,6 +7,8 @@ import { parseFile } from '../shared/uploads';
 import { exportTable, downloadText } from '../shared/download';
 import { previewTable } from '../shared/engine';
 import type { Workflow } from '../shared/types';
+import { importYxmd, type YxmdImport } from '../shared/api';
+import { ImportAlteryx } from './ImportAlteryx';
 
 interface MenuItem {
   label?: string;
@@ -22,6 +24,9 @@ export function MenuBar() {
   const [open, setOpen] = useState<string | null>(null);
   const ref = useRef<HTMLDivElement>(null);
   const dataRef = useRef<HTMLInputElement>(null);
+  const yxmdRef = useRef<HTMLInputElement>(null);
+  const [yxmd, setYxmd] = useState<YxmdImport | null>(null);
+  const [yxmdErr, setYxmdErr] = useState<string | null>(null);
   const wfRef = useRef<HTMLInputElement>(null);
 
   const store = useStore;
@@ -69,6 +74,23 @@ export function MenuBar() {
       updateConfig(nodeId, { source: id });
     } catch {
       /* ignore */
+    }
+  };
+
+  const importAlteryx = () => yxmdRef.current?.click();
+  const onYxmdFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const picked = Array.from(e.target.files ?? []);
+    e.target.value = '';
+    // Select the .yxmd together with any .yxmc it calls — Designer stores only the
+    // macro's name in the workflow, so the bodies have to come along to be inlined.
+    const file = picked.find((f) => f.name.toLowerCase().endsWith('.yxmd')) ?? picked[0];
+    const macroFiles = picked.filter((f) => f !== file && f.name.toLowerCase().endsWith('.yxmc'));
+    if (!file) return;
+    try {
+      setYxmd(await importYxmd(file, macroFiles));
+      setYxmdErr(null);
+    } catch (err) {
+      setYxmdErr(err instanceof Error ? err.message : 'Could not read that workflow.');
     }
   };
 
@@ -130,6 +152,7 @@ export function MenuBar() {
       { separator: true },
       { label: 'Add Input Data', icon: 'Database', action: () => addNode('velocity.input', 220, 220) },
       { label: 'Import data (CSV / JSON)…', icon: 'Upload', action: importData },
+      { label: 'Import Alteryx workflow (.yxmd + .yxmc)…', icon: 'FileInput', action: importAlteryx },
       { separator: true },
       { label: 'Export results as CSV', icon: 'Download', action: () => exportResults('csv') },
       { label: 'Export results as JSON', icon: 'FileJson', action: () => exportResults('json') },
@@ -183,6 +206,13 @@ export function MenuBar() {
     <nav className="v-menu" ref={ref}>
       <input ref={dataRef} type="file" accept=".csv,.tsv,.txt,.tab,.psv,.json,.ndjson,.xlsx,.xls,.xlsb,.xlsm,.ods" style={{ display: 'none' }} onChange={onDataFile} />
       <input ref={wfRef} type="file" accept=".json" style={{ display: 'none' }} onChange={onWorkflowFile} />
+      <input ref={yxmdRef} type="file" accept=".yxmd,.yxmc,.xml" multiple style={{ display: 'none' }} onChange={onYxmdFile} />
+      {yxmd && <ImportAlteryx result={yxmd} onClose={() => setYxmd(null)} />}
+      {yxmdErr && (
+        <div className="v-toast-err" role="alert" onClick={() => setYxmdErr(null)}>
+          {yxmdErr}
+        </div>
+      )}
       {Object.keys(MENUS).map((name) => (
         <div className="v-menu-wrap" key={name}>
           <button

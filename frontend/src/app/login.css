@@ -81,22 +81,35 @@
   display: flex;
   flex-direction: column;
   padding: clamp(26px, 3.4vw, 52px);
-  overflow: hidden;
+  /* Never clip: a short viewport must scroll, not silently swallow the last
+     feature and the entire footer row. */
+  overflow-y: auto;
+  min-height: 0;
 }
 .v-login-brandtop {
   position: relative;
   z-index: 1;
 }
+/* The wordmark is a transparent cut-out, trimmed to its own ink — the old asset
+   carried ~66% dead white padding, so most of its box height was empty. At the
+   same box size the mark now reads roughly twice as large. */
 .v-login-logo {
-  height: clamp(64px, 9vh, 92px);
+  display: block;
+  height: clamp(46px, 5.6vh, 64px);
   width: auto;
-  max-width: 320px;
+  max-width: 300px;
   object-fit: contain;
   object-position: left center;
   background: none;
+  opacity: 0.94;
 }
-:root[data-theme='dark'] .v-login-logo {
-  filter: invert(1) brightness(2.4);
+:root[data-theme='dark'] .v-logo-onlight,
+:root[data-theme='light'] .v-logo-ondark {
+  display: none;
+}
+/* A hairline glow lifts the white mark off the deep violet field. */
+:root[data-theme='dark'] .v-logo-ondark {
+  filter: drop-shadow(0 0 22px color-mix(in srgb, var(--v-brand) 45%, transparent));
 }
 
 .v-login-hero {
@@ -510,21 +523,23 @@
   animation: v-spin 0.8s linear infinite;
 }
 
+/* Runs as a normal sentence. `display:flex` made every text node and the <b> a
+   separate flex item, so the line broke into three ragged columns instead of
+   wrapping as prose. */
 .v-login-hint {
-  display: flex;
-  align-items: center;
-  gap: 6px;
   font-size: 11.5px;
   color: var(--v-text-muted);
   margin: 3px 0 0;
-  line-height: 1.4;
+  line-height: 1.5;
 }
 .v-login-hint b {
   color: var(--v-text-dim);
+  font-weight: 600;
 }
 .v-login-hint svg {
   color: var(--v-brand-hi);
-  flex-shrink: 0;
+  vertical-align: -2px;
+  margin-right: 5px;
 }
 
 .v-login-legal {
@@ -550,6 +565,49 @@
 }
 
 /* ---------------- responsive ---------------- */
+
+/* Short viewports — a 768px-tall laptop is the common case, and the hero's full
+   rhythm does not fit one. Tighten the vertical spacing so the story panel still
+   ends with its footer on screen instead of scrolling. */
+@media (max-height: 820px) {
+  .v-login-hero {
+    padding: 16px 0;
+  }
+  .v-login-eyebrow {
+    margin-bottom: 12px;
+  }
+  .v-login-hero h1 {
+    font-size: clamp(30px, 3.6vw, 44px);
+    margin-bottom: 12px;
+  }
+  .v-login-lede {
+    font-size: 14px;
+    line-height: 1.5;
+    margin-bottom: 18px;
+  }
+  .v-login-features {
+    gap: 10px;
+  }
+  .v-login-feat-ico {
+    width: 32px;
+    height: 32px;
+  }
+}
+
+/* Shorter still: the lede is the most expendable line — the features carry the
+   same message in less space. */
+@media (max-height: 680px) {
+  .v-login-lede {
+    display: none;
+  }
+  .v-login-hero h1 {
+    font-size: clamp(28px, 3.2vw, 38px);
+  }
+  .v-login-logo {
+    height: 56px;
+  }
+}
+
 @media (max-width: 900px) {
   .v-login {
     grid-template-columns: 1fr;

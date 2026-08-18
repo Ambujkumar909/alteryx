@@ -9,6 +9,18 @@ datasets/
 .bench/
 *.duckdb
 
+# ---- REAL production data & customer documents: never publish ----
+# The workbooks hold live dealer names/emails/sales; the .yxmd Email tools
+# carry live customer recipient lists; the PDFs are real dealer reports.
+Anupam Sir/
+smple_workflow/
+Degrowth-Intimation.zip
+/*.pdf
+frontend/public/assets/signature.png
+
+# ---- build artifacts ----
+frontend/tsconfig.tsbuildinfo
+
 # ---- dependencies / build output ----
 backend/.venv/
 frontend/node_modules/
@@ -23,3 +35,4 @@ Thumbs.db
 *.log
 Screenshot*.png
 image.png
+/build/

@@ -17,6 +17,12 @@ RUN mkdir -p /data
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+# Barlow (SIL Open Font License) is the D'Decor report face. WeasyPrint resolves
+# fonts through fontconfig, so the family has to exist in the image for a rendered
+# PDF to match the Designer output rather than falling back to DejaVu.
+COPY app/fonts /usr/local/share/fonts/barlow
+RUN fc-cache -f >/dev/null 2>&1 || true
+
 COPY app ./app
 
 EXPOSE 8000

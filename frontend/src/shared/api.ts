@@ -369,3 +369,40 @@ export async function runWorkflow(
   if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail ?? `Run failed (${res.status})`);
   return res.json();
 }
+
+/* ---------------------------- Alteryx import ---------------------------- */
+
+export interface YxmdIssue {
+  nodeId: string;
+  originalTool: string;
+}
+export interface YxmdUnresolved {
+  nodeId: string;
+  path: string;
+  sheet: string;
+}
+export interface YxmdImport {
+  name: string;
+  nodes: { id: string; toolId: string; config: Record<string, unknown>; position?: { x: number; y: number } }[];
+  edges: { source: string; target: string; sourceAnchor: string; targetAnchor: string }[];
+  issues: string[];
+  placeholders: YxmdIssue[];
+  unresolvedInputs: YxmdUnresolved[];
+}
+
+/**
+ * Import an Alteryx Designer workflow (.yxmd) and translate it to a Velocity graph.
+ *
+ * A .yxmd stores only a macro's NAME, never its body, so any .yxmc the workflow
+ * calls has to be supplied alongside it to be inlined.
+ */
+export async function importYxmd(file: File, macroFiles: File[] = []): Promise<YxmdImport> {
+  const fd = new FormData();
+  fd.append('file', file);
+  for (const m of macroFiles) fd.append('macros', m);
+  const res = await fetch(`${BASE}/api/import/yxmd`, { method: 'POST', body: fd });
+  if (!res.ok) {
+    throw new Error((await res.json().catch(() => ({}))).detail ?? `Import failed (${res.status})`);
+  }
+  return res.json();
+}

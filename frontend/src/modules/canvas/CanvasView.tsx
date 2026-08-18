@@ -38,7 +38,8 @@ export function CanvasView() {
   const selectNode = useStore((s) => s.selectNode);
   const addNode = useStore((s) => s.addNode);
 
-  const { screenToFlowPosition } = useReactFlow();
+  const { screenToFlowPosition, fitView } = useReactFlow();
+
   const theme = useTheme((s) => s.theme);
   const wrapRef = useRef<HTMLDivElement>(null);
 
@@ -57,10 +58,15 @@ export function CanvasView() {
     setRfNodes(
       workflow.nodes.map((n) => ({
         id: n.id,
-        type: n.toolId === 'velocity.comment' ? 'tool' : 'tool',
+        type: 'tool',
         position: { x: n.x, y: n.y },
         data: {} as NData,
         selected: n.id === selectedNodeId,
+        // A container frames the tools inside it, so it has to sit behind them.
+        // Containers and note panels frame/annotate the tools, so they sit behind.
+        ...(n.toolId === 'velocity.container' || n.toolId === 'velocity.comment'
+          ? { zIndex: -1 }
+          : {}),
       })),
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -85,6 +91,16 @@ export function CanvasView() {
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [edgeSig]);
+
+  // An imported workflow arrives with Designer's own coordinates, which sit
+  // nowhere near the default viewport — without this you land on blank canvas and
+  // assume the import failed. Frame it whenever the workflow identity changes.
+  useEffect(() => {
+    if (workflow.nodes.length === 0) return;
+    const t = setTimeout(() => fitView({ padding: 0.2, maxZoom: 1, duration: 300 }), 80);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [workflow.id]);
 
   const handleNodesChange = useCallback(
     (changes: NodeChange<RFNode<NData>>[]) => {
@@ -172,14 +188,18 @@ export function CanvasView() {
       >
         <Background variant={BackgroundVariant.Dots} gap={22} size={1.4} color={dotsColor} />
         <Controls className="v-flow-controls" showInteractive={false} />
-        <MiniMap
-          className="v-flow-minimap"
-          nodeColor={minimapColor}
-          nodeStrokeWidth={2}
-          maskColor={theme === 'dark' ? 'rgba(6,4,12,0.72)' : 'rgba(120,120,150,0.18)'}
-          pannable
-          zoomable
-        />
+        {/* A minimap of nothing is just a dark rectangle sitting on the empty
+            state — show it once there is something to navigate. */}
+        {!isEmpty && (
+          <MiniMap
+            className="v-flow-minimap"
+            nodeColor={minimapColor}
+            nodeStrokeWidth={2}
+            maskColor={theme === 'dark' ? 'rgba(6,4,12,0.72)' : 'rgba(120,120,150,0.18)'}
+            pannable
+            zoomable
+          />
+        )}
       </ReactFlow>
       {isEmpty && <CanvasOverlay />}
     </div>

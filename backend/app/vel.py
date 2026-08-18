@@ -9,7 +9,7 @@ KEYWORDS = {"IF", "THEN", "ELSEIF", "ELSE", "ENDIF", "AND", "OR", "NOT", "IN", "
 
 # VEL function name -> SQL function name (DuckDB). Names not listed pass through lowercased.
 FN = {
-    "UPPERCASE": "upper", "LOWERCASE": "lower", "TITLECASE": "initcap",
+    "UPPERCASE": "upper", "LOWERCASE": "lower", "TITLECASE": "title_case",
     "TRIM": "trim", "TRIMLEFT": "ltrim", "TRIMRIGHT": "rtrim", "LENGTH": "length",
     "LEFT": "left", "RIGHT": "right", "REVERSESTRING": "reverse", "REVERSE": "reverse",
     "INT": "trunc",
@@ -54,6 +54,34 @@ def _is_num_lit(s: str) -> bool:
     return bool(_NUM_LIT.match(s.strip()))
 
 
+# VEL functions whose result is textual. Used to decide whether '+' means
+# arithmetic or Alteryx string concatenation.
+STR_FNS = {
+    "UPPERCASE", "LOWERCASE", "TITLECASE", "TRIM", "TRIMLEFT", "TRIMRIGHT",
+    "LEFT", "RIGHT", "SUBSTRING", "REVERSESTRING", "REVERSE", "CONCAT",
+    "REPLACE", "REPLACECHAR", "REGEX_REPLACE", "REPLACEFIRST", "PADLEFT",
+    "PADRIGHT", "TOSTRING", "DATETIMEFORMAT", "GETLEFT", "GETRIGHT", "GETWORD",
+    "GETPART", "STRIPQUOTES", "MD5", "MD5_ASCII", "MD5_UNICODE", "MD5_UTF8",
+    "UUIDCREATE", "CHARFROMINT", "REGEX_REPLACECHAR",
+}
+
+
+def _unwrap(t: str) -> str:
+    """Strip fully-balanced outer parentheses: '((a))' -> 'a', but '(a)+(b)' is left alone."""
+    t = t.strip()
+    while len(t) > 1 and t[0] == "(" and t[-1] == ")":
+        depth = 0
+        for i, ch in enumerate(t):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and i != len(t) - 1:
+                    return t          # the opening paren closes early -> not a wrapper
+        t = t[1:-1].strip()
+    return t
+
+
 def _lex(src: str):
     toks = []
     i, n = 0, len(src)
@@ -89,13 +117,13 @@ def _lex(src: str):
             q = c
             i += 1
             s = ""
+            # Alteryx string literals are RAW: backslash is an ordinary character
+            # (every Windows path in the D'Decor workflows is written unescaped, and
+            # "...\Output\" must terminate at the quote). A quote of the other type
+            # simply sits inside; there is no escape sequence.
             while i < n and src[i] != q:
-                if src[i] == "\\" and i + 1 < n:
-                    s += src[i + 1]
-                    i += 2
-                else:
-                    s += src[i]
-                    i += 1
+                s += src[i]
+                i += 1
             i += 1
             toks.append(("str", s))
             continue
@@ -146,6 +174,14 @@ class _Parser:
     def __init__(self, toks):
         self.toks = toks
         self.p = 0
+        self._str: set[str] = set()   # emitted fragments known to be textual
+
+    def _is_str(self, sql: str) -> bool:
+        """Does this emitted fragment produce text? String literals and the
+        string-returning function library are known statically; a bare column
+        reference is unknown and treated as numeric (Alteryx does the same when
+        neither operand is textual)."""
+        return sql in self._str or _unwrap(sql).startswith("'")
 
     def peek(self):
         return self.toks[self.p]
@@ -198,6 +234,13 @@ class _Parser:
             self.nxt()
             right = self.expr(BIND[op][1])
             sqlop = OPMAP.get(op, op)
+            # Alteryx overloads '+' as string concatenation. DuckDB's '+' is
+            # arithmetic only and binder-errors on VARCHAR, so when either side is
+            # known-textual emit '||' instead (NULL-propagating, same as Alteryx).
+            if op == "+" and (self._is_str(left) or self._is_str(right)):
+                left = f"(CAST({left} AS VARCHAR) || CAST({right} AS VARCHAR))"
+                self._str.add(left)
+                continue
             # Smart numeric comparison: when one side is a numeric literal, coerce
             # the other side with TRY_CAST(.. AS DOUBLE) so comparing a text column
             # against a number never binder-errors — junk text becomes NULL, which
@@ -263,6 +306,33 @@ class _Parser:
         raise VelError(f"Unexpected {t[1] or t[0]}")
 
     def call(self, name, args):
+        sql = self._call(name, args)
+        if name in STR_FNS:
+            self._str.add(sql)
+        return sql
+
+    def _call(self, name, args):
+        if name == "ROUND" and len(args) == 2:
+            # Alteryx Round(x, mult) rounds to the nearest MULTIPLE of mult —
+            # Round(x, 1) is nearest integer, Round(x, 0.01) is two decimals.
+            # SQL round(x, n) counts decimal DIGITS instead, so mapping directly
+            # turned every Round(x, 1) in the D'Decor workbooks into one decimal
+            # place. The reference PDF's '1,561,635' comes from multiple-semantics.
+            # the outer round() strips binary-float artifacts (23 * 0.1 =
+            # 2.3000000000000003) without touching real precision
+            return (f"round((round(TRY_CAST({args[0]} AS DOUBLE) / ({args[1]})) "
+                    f"* ({args[1]})), 10)")
+        if name == "TOSTRING" and len(args) >= 2:
+            # Alteryx: ToString(number, numDecimalPlaces, addThousandsSeparator).
+            # Both extra arguments are authored as literals in practice, which is
+            # what a format string needs; anything else falls back to a plain cast.
+            dec = _unwrap(args[1])
+            sep = _unwrap(args[2]) if len(args) > 2 else "0"
+            if dec.isdigit():
+                if sep not in ("0", "FALSE", "false"):
+                    return f"format('{{:,.{int(dec)}f}}', TRY_CAST({args[0]} AS DOUBLE))"
+                return f"printf('%.{int(dec)}f', TRY_CAST({args[0]} AS DOUBLE))"
+            return f"CAST({args[0]} AS VARCHAR)"
         if name == "IIF":
             a = args + ["NULL"] * (3 - len(args))
             return f"(CASE WHEN {a[0]} THEN {a[1]} ELSE {a[2]} END)"

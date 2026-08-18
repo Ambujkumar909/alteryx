@@ -66,7 +66,11 @@ export function LoginPage() {
       {/* ---------------- brand / story panel ---------------- */}
       <section className="v-login-brand">
         <div className="v-login-brandtop">
-          <img src="/brand/icon-512.png" alt="D'Decor" className="v-login-logo" />
+          {/* Two cut-outs rather than one filtered image: the source PNG has an
+              opaque white background, so inverting it for dark mode produced a
+              black rectangle instead of a white wordmark. */}
+          <img src="/brand/logo-light.png" alt="D'Decor" className="v-login-logo v-logo-onlight" />
+          <img src="/brand/logo-dark.png" alt="" aria-hidden="true" className="v-login-logo v-logo-ondark" />
         </div>
 
         <div className="v-login-hero">

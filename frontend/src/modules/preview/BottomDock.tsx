@@ -9,6 +9,11 @@ import { MessagesView } from './MessagesView';
 import { ProfileView } from './ProfileView';
 import './preview.css';
 
+/** The dock never shrinks the canvas below this — the canvas is the workspace. */
+const MIN_CANVAS = 240;
+/** Below this the dock's tabs and grid have no room to be useful. */
+const MIN_DOCK = 150;
+
 export function BottomDock() {
   const open = useStore((s) => s.bottomOpen);
   const toggle = useStore((s) => s.toggleBottom);
@@ -23,8 +28,31 @@ export function BottomDock() {
   const previewResult = useStore((s) => s.previewResult);
   const previewLoading = useStore((s) => s.previewLoading);
 
-  const [height, setHeight] = useState(280);
+  // The canvas is the workspace, so the dock is sized RELATIVE to the viewport
+  // and may never squeeze the canvas below MIN_CANVAS. A fixed 280px dock left
+  // only 154px of canvas on a 609px-tall window — a quarter of the screen for the
+  // thing the user actually works in.
+  const [height, setHeight] = useState(() =>
+    Math.round(Math.min(340, Math.max(MIN_DOCK, window.innerHeight * 0.32))),
+  );
   const dragRef = useRef<{ startY: number; startH: number } | null>(null);
+  const dockRef = useRef<HTMLDivElement>(null);
+
+  /** Tallest the dock may be without starving the canvas. */
+  const maxHeight = useCallback(() => {
+    const col = dockRef.current?.parentElement;
+    const avail = col?.clientHeight ?? window.innerHeight;
+    return Math.max(MIN_DOCK, avail - MIN_CANVAS);
+  }, []);
+
+  // Re-clamp whenever the window changes: shrinking it must shrink the dock, not
+  // the canvas.
+  useEffect(() => {
+    const clamp = () => setHeight((h) => Math.min(h, maxHeight()));
+    clamp();
+    window.addEventListener('resize', clamp);
+    return () => window.removeEventListener('resize', clamp);
+  }, [maxHeight]);
 
   const onDragStart = useCallback(
     (e: React.MouseEvent) => {
@@ -32,7 +60,7 @@ export function BottomDock() {
       const onMove = (ev: MouseEvent) => {
         if (!dragRef.current) return;
         const dy = dragRef.current.startY - ev.clientY;
-        setHeight(Math.max(140, Math.min(720, dragRef.current.startH + dy)));
+        setHeight(Math.max(MIN_DOCK, Math.min(maxHeight(), dragRef.current.startH + dy)));
       };
       const onUp = () => {
         dragRef.current = null;
@@ -42,7 +70,7 @@ export function BottomDock() {
       window.addEventListener('mousemove', onMove);
       window.addEventListener('mouseup', onUp);
     },
-    [height],
+    [height, maxHeight],
   );
 
   const previewNode = preview ? workflow.nodes.find((n) => n.id === preview.nodeId) : undefined;
@@ -75,7 +103,7 @@ export function BottomDock() {
   }
 
   return (
-    <div className="v-dock" style={{ height }}>
+    <div className="v-dock" ref={dockRef} style={{ height }}>
       <div className="v-dock-resize" onMouseDown={onDragStart} />
       <div className="v-dock-bar">
         <div className="v-dock-tabs">

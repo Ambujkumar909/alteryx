@@ -266,6 +266,20 @@
   border-radius: var(--r-md);
   overflow: hidden;
 }
+/* React Flow's default minimap is 200x150 — over half the height of a 264px
+   canvas on a laptop. Scale it with the space it sits in. */
+@media (max-height: 780px) {
+  .v-flow-minimap {
+    width: 156px !important;
+    height: 108px !important;
+  }
+}
+@media (max-height: 660px) {
+  .v-flow-minimap {
+    width: 132px !important;
+    height: 88px !important;
+  }
+}
 .react-flow__minimap-mask {
   fill: var(--scrim);
 }
@@ -328,4 +342,67 @@
   display: flex;
   gap: var(--sp-2);
   margin-top: var(--sp-3);
+}
+
+/* ---------------- tool container (Alteryx group frame) ----------------
+   A container is a sized frame drawn BEHIND the tools it groups, not a node in
+   the flow. Pointer events stay off so it never steals a click from the tools
+   sitting on top of it. */
+.v-node-container {
+  border: 1.5px dashed var(--cborder);
+  background: color-mix(in srgb, var(--cfill) 8%, transparent);
+  border-radius: 10px;
+  pointer-events: none;
+  position: relative;
+}
+.v-node-container.sel {
+  border-style: solid;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--v-brand) 45%, transparent);
+}
+.v-node-container-cap {
+  position: absolute;
+  top: -9px;
+  left: 12px;
+  padding: 0 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--v-text-dim);
+  background: var(--v-bg-void);
+  border-radius: 4px;
+  white-space: nowrap;
+}
+.v-node-container-cap em {
+  font-style: normal;
+  color: var(--v-warn);
+}
+/* A tool switched off by its container reads as inert. */
+.v-node.off {
+  opacity: 0.42;
+  filter: saturate(0.4);
+}
+.v-node-container.off {
+  border-color: var(--v-warn);
+  opacity: 0.75;
+}
+
+/* An imported TextBox is a sized annotation panel that sits BEHIND the tools it
+   describes, exactly as it does on the Designer canvas. */
+.v-node-comment.panel {
+  display: block;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--nfill) 22%, transparent);
+  border: 1px solid color-mix(in srgb, var(--nfill) 55%, transparent);
+  color: var(--v-text-dim);
+  line-height: 1.35;
+  white-space: pre-wrap;
+  overflow: hidden;
+  pointer-events: none;
+}
+:root[data-theme='light'] .v-node-comment.panel {
+  background: color-mix(in srgb, var(--nfill) 55%, transparent);
+  color: #1c1830;
+}
+.v-node-comment.panel.sel {
+  outline: 2px solid var(--v-brand);
 }

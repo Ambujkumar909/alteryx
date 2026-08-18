@@ -3,7 +3,7 @@ import { Handle, Position, type NodeProps } from '@xyflow/react';
 import { Icon } from '../../shared/ui/Icon';
 import { getTool, categoryColorVar } from '../../shared/registry';
 import { useStore } from '../../shared/store';
-import type { Anchor, NodeStatus } from '../../shared/types';
+import type { Anchor, NodeStatus, ToolMeta } from '../../shared/types';
 
 const anchorTone = (a: Anchor): string => {
   switch (a.tone) {
@@ -47,18 +47,66 @@ export const ToolNode = memo(function ToolNode({ id, selected }: NodeProps) {
   const tel = useStore((s) => s.telemetry[id]);
   const setPreview = useStore((s) => s.setPreview);
   if (!node) return null;
-  const tool = getTool(node.toolId);
-  if (!tool) return null;
+  // NEVER return null for an unknown toolId: a null node mounts 0×0 with no
+  // handles and React Flow silently drops every edge touching it — one missing
+  // registry entry would disconnect the graph around it.
+  const tool = getTool(node.toolId) ?? {
+    ...(getTool('velocity.placeholder') as ToolMeta),
+    toolId: node.toolId,
+    name: node.toolId.replace(/^velocity\./, ''),
+  };
 
   const color = `var(${categoryColorVar(tool.category)})`;
   const status = tel?.status ?? 'idle';
   const isComment = tool.toolId === 'velocity.comment';
 
   if (isComment) {
+    // An imported Alteryx TextBox is a SIZED annotation panel with its own fill —
+    // rendering it as a small pill made 35 notes look like orphaned tools.
+    const cw = Number(node.config.width) || 0;
+    const ch = Number(node.config.height) || 0;
+    const sized = cw > 0 && ch > 0;
     return (
-      <div className={`v-node-comment ${selected ? 'sel' : ''}`}>
-        <Icon name="MessageSquare" size={13} />
+      <div
+        className={`v-node-comment${sized ? ' panel' : ''} ${selected ? 'sel' : ''}`}
+        style={
+          sized
+            ? {
+                width: cw,
+                height: ch,
+                ['--nfill' as string]: String(node.config.fill ?? 'transparent'),
+                fontSize: node.config.fontSize ? `${Number(node.config.fontSize) * 1.33}px` : undefined,
+              }
+            : undefined
+        }
+      >
+        {!sized && <Icon name="MessageSquare" size={13} />}
         <span>{String(node.config.text ?? 'Note…')}</span>
+      </div>
+    );
+  }
+
+  // An Alteryx Tool Container is a sized GROUP that frames the tools inside it,
+  // not a tool in the flow — rendering it as a normal node put a small box on top
+  // of the group it was supposed to surround.
+  if (tool.toolId === 'velocity.container') {
+    const w = Number(node.config.width) || 320;
+    const h = Number(node.config.height) || 180;
+    const off = node.config.disabled ? ' off' : '';
+    return (
+      <div
+        className={`v-node-container${off} ${selected ? 'sel' : ''}`}
+        style={{
+          width: w,
+          height: h,
+          ['--cfill' as string]: String(node.config.fill ?? 'transparent'),
+          ['--cborder' as string]: String(node.config.border ?? 'var(--v-line-strong)'),
+        }}
+      >
+        <span className="v-node-container-cap">
+          {String(node.config.label ?? '') || 'Container'}
+          {node.config.disabled ? <em> · disabled</em> : null}
+        </span>
       </div>
     );
   }
@@ -68,7 +116,7 @@ export const ToolNode = memo(function ToolNode({ id, selected }: NodeProps) {
 
   return (
     <div
-      className={`v-node status-${status} ${selected ? 'sel' : ''}`}
+      className={`v-node status-${status} ${selected ? 'sel' : ''}${node.config.disabled ? ' off' : ''}`}
       style={{ ['--nc' as string]: color, ['--ring' as string]: statusRing(status) }}
       onDoubleClick={() => outputs.length && setPreview(id, outputs[0]!.name)}
     >
@@ -181,6 +229,8 @@ function configSummary(toolId: string, cfg: Record<string, unknown>): string {
   switch (toolId) {
     case 'velocity.input':
       return String(cfg.source ?? 'no source');
+    case 'velocity.placeholder':
+      return String(cfg.originalTool ?? cfg.originalPlugin ?? 'untranslated tool');
     case 'velocity.filter':
       return cfg.mode === 'basic' ? `${cfg.column ?? '?'} ${cfg.op ?? ''} ${cfg.value ?? ''}` : String(cfg.expression ?? 'no filter');
     case 'velocity.formula':

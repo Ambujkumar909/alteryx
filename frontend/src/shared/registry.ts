@@ -373,6 +373,10 @@ export const TOOLS: ToolMeta[] = [
   }),
   t({ toolId: 'velocity.autofield', name: 'Auto Field', category: 'prep', icon: 'Wand', blurb: 'Scan every value and assign the best type — leading-zero codes stay text (Alteryx rule).', inputs: [IN()], outputs: [OUT()], capabilities: [], runnable: true, config: [f('columns', 'String columns to convert (empty = all)', 'columns')] }),
   t({ toolId: 'velocity.blockuntildone', name: 'Block Until Done', category: 'developer', icon: 'OctagonPause', blurb: 'Release records downstream only when upstream completes — outputs fire 1 → 2 → 3.', inputs: [IN()], outputs: [OUT('one', '1'), OUT('two', '2'), OUT('three', '3')], capabilities: [], runnable: true, config: [] }),
+  // A tool the importer could not translate (e.g. a macro whose .yxmc was not
+  // supplied). It must still RENDER — with ports — or its edges vanish and the
+  // graph looks broken; the engine passes records straight through it.
+  t({ toolId: 'velocity.placeholder', name: 'Placeholder', category: 'developer', icon: 'PackageX', blurb: 'Untranslated tool kept as a pass-through so the workflow stays whole. Supply the missing .yxmc (or replace it) to restore the original.', inputs: [IN('input', 'In', 'optional')], outputs: [OUT()], capabilities: [], runnable: true, config: [] }),
   t({
     toolId: 'velocity.binning',
     name: 'Multi-Field Binning',

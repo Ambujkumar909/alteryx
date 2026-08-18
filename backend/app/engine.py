@@ -24,11 +24,20 @@ def mg_names(node_id: str) -> tuple[str, str]:
 
 
 def sqltype(t: str) -> str:
+    """Velocity type name -> DuckDB type. Alteryx's own type vocabulary is accepted
+    too, so a converted .yxmd keeps its declared field types instead of silently
+    collapsing every Double/Int32/V_WString to VARCHAR."""
     return {
+        # Velocity vocabulary (what the Select grid emits)
         "string": "VARCHAR", "int": "BIGINT", "float": "DOUBLE",
         "decimal": "DECIMAL(38,4)", "bool": "BOOLEAN", "date": "DATE",
         "datetime": "TIMESTAMP",
-    }.get(t, "VARCHAR")
+        # Alteryx vocabulary (what a .yxmd SelectField/FormulaField declares)
+        "byte": "UTINYINT", "int16": "SMALLINT", "int32": "INTEGER", "int64": "BIGINT",
+        "fixeddecimal": "DECIMAL(38,4)", "double": "DOUBLE",
+        "v_string": "VARCHAR", "wstring": "VARCHAR", "v_wstring": "VARCHAR",
+        "time": "TIME", "blob": "BLOB", "spatialobj": "VARCHAR",
+    }.get((t or "").strip().lower(), "VARCHAR")
 
 
 # coerce a possibly-formatted numeric column ($1,234.56 / 1 234) to DOUBLE for math
@@ -202,10 +211,14 @@ class Compiler:
             raise CompileError(f"Node {node_id} has no '{anchor}' input")
         return self.sql_for(*srcs[0])
 
-    def _joinmulti_select(self, sqls: list[str], keys: list[str], n: int) -> str:
+    def _joinmulti_select(self, sqls: list[str], keys, n: int) -> str:
         """Join Multiple projection: keys COALESCE'd across all inputs; every other
         column kept, with an input-number suffix when its name repeats (Alteryx
         marks duplicates for manual deselection — auto-renaming is safer)."""
+        # keys arrives either as one shared list or per-input lists
+        kbi = keys if keys and isinstance(keys[0], list) else [list(keys)] * n
+        while len(kbi) < n:
+            kbi.append(kbi[0])
         schemas: list[list[str]] = []
         if self.probe is not None:
             try:
@@ -214,11 +227,13 @@ class Compiler:
                 schemas = []
         if not schemas or any(not s for s in schemas):
             return "*"  # schema unknown (probe-less compile): raw star
-        keyset = {k.lower() for k in keys}
+        keyset = {kbi[i][p].lower() for i in range(min(n, len(kbi)))
+                  for p in range(len(kbi[i]))}
         parts = []
-        for k in keys:
-            refs = ", ".join(f"j{i}.{q(k)}" for i in range(n))
-            parts.append(f"COALESCE({refs}) AS {q(k)}")
+        npos = min(len(k) for k in kbi[:n] if k) if any(kbi[:n]) else 0
+        for p in range(npos):
+            refs = ", ".join(f"j{i}.{q(kbi[i][p])}" for i in range(n))
+            parts.append(f"COALESCE({refs}) AS {q(kbi[0][p])}")
         seen = set(keyset)
         for i, cols in enumerate(schemas):
             for c in cols:
@@ -233,6 +248,18 @@ class Compiler:
                         k2 += 1
                 seen.add(name.lower())
                 parts.append(f"j{i}.{q(c)} AS {q(name)}")
+        # Alteryx's own output vocabulary: Input_#N_<field>. The imported
+        # workflows reference these names in later joins, uniques and filters, so
+        # emit them as aliases alongside the friendly names above.
+        for i, cols in enumerate(schemas):
+            for c in cols:
+                if c == "__rn":
+                    continue
+                alias = f"Input_#{i + 1}_{c}"
+                if alias.lower() in seen:
+                    continue
+                seen.add(alias.lower())
+                parts.append(f"j{i}.{q(c)} AS {q(alias)}")
         return ", ".join(parts) if parts else "*"
 
     def sql_for(self, node_id: str, anchor: str) -> str:
@@ -252,9 +279,26 @@ class Compiler:
         tool = node["toolId"]
         cfg = node.get("config", {}) or {}
 
+        if cfg.get("disabled"):
+            # Alteryx does not run a tool inside a disabled container, and neither
+            # does anything downstream of it. Say so rather than quietly producing
+            # results the original workflow never would.
+            raise CompileError(
+                "This tool is switched off (it sits in a disabled container in the "
+                "imported workflow). Enable it to include it in the run.")
+
         if tool in ("velocity.input", "velocity.dbinput", "velocity.s3input",
                     "velocity.restinput", "velocity.deltaread", "velocity.directory",
                     "velocity.gsheets"):
+            if not str(cfg.get("source", "")).strip():
+                # Every input of a freshly imported workflow starts unbound, so this
+                # is the first error most users will meet. Say what to do instead of
+                # letting it surface as 'Table with name ds_ does not exist'.
+                orig = cfg.get("sourcePath")
+                where = f" (originally {orig})" if orig else ""
+                raise CompileError(
+                    f"This Input has no data source{where}. Pick an uploaded dataset "
+                    f"or upload the file to bind it.")
             src = self.resolve(cfg.get("source", ""))
             if anchor == "quarantine":
                 # malformed rows are dropped at ingest; nothing to quarantine at query time
@@ -285,15 +329,35 @@ class Compiler:
                 keep = cfg.get("keep") or []  # legacy
                 sel = ", ".join(q(c) for c in keep) if keep else "*"
                 return f"SELECT {sel} FROM ({inp})"
-            parts = []
+            # A Select carried over from another workflow routinely lists fields that
+            # are not in the incoming data (renamed upstream, or the config outlived
+            # the schema). Alteryx flags those as missing and carries on, so resolve
+            # against the real schema and skip what is not there rather than letting
+            # the whole workflow fail on a binder error.
+            avail: dict[str, str] = {}
+            if self.probe is not None:
+                try:
+                    avail = {m["name"].lower(): m["name"] for m in self.probe(inp)}
+                except Exception:  # noqa: BLE001 - no probe, trust the config
+                    avail = {}
+            parts, taken = [], set()
             for name in order:
                 c = colcfg.get(name, {})
                 if c.get("keep") is False:
                     continue
+                real = avail.get(name.lower(), name) if avail else name
+                if avail and name.lower() not in avail:
+                    continue                      # missing field -> skipped, not fatal
+                taken.add(real.lower())
                 # TRY_CAST: a type override on dirty values yields NULL, never a crash.
-                expr = f"TRY_CAST({q(name)} AS {sqltype(c['type'])})" if c.get("type") else q(name)
+                expr = f"TRY_CAST({q(real)} AS {sqltype(c['type'])})" if c.get("type") else q(real)
                 alias = c.get("rename") or name
                 parts.append(f"{expr} AS {q(alias)}")
+            # Alteryx's '*Unknown' row: let fields the config never mentioned through.
+            if cfg.get("unknown") and avail:
+                for low, real in avail.items():
+                    if low not in taken and real not in order:
+                        parts.append(q(real))
             return f"SELECT {', '.join(parts) if parts else '*'} FROM ({inp})"
 
         if tool == "velocity.filter":
@@ -311,10 +375,27 @@ class Compiler:
             for fd in formulas:
                 if not fd.get("expression"):
                     continue
+                if fd.get("enabled") is False:      # Alteryx keeps disabled rows in the XML
+                    continue
                 expr = vel_to_sql(fd["expression"])
                 if fd.get("type") and fd["type"] != "auto":
                     expr = f"TRY_CAST({expr} AS {sqltype(fd['type'])})"
-                sql = f"SELECT *, ({expr}) AS {q(fd.get('target', 'NewField'))} FROM ({sql})"
+                target = fd.get("target", "NewField")
+                # Writing to an EXISTING field must overwrite it in place, not append a
+                # second column of the same name (which SELECT *, .. silently does and
+                # which then resolves to the ORIGINAL value downstream). Alteryx's
+                # Formula tool overwrites and keeps the field's position -> * REPLACE.
+                existing = None
+                if self.probe is not None:
+                    try:
+                        existing = next((m["name"] for m in self.probe(sql)
+                                         if m["name"].lower() == target.lower()), None)
+                    except Exception:  # noqa: BLE001 - probe unavailable, fall back to append
+                        existing = None
+                if existing is not None:
+                    sql = f"SELECT * REPLACE (({expr}) AS {q(existing)}) FROM ({sql})"
+                else:
+                    sql = f"SELECT *, ({expr}) AS {q(target)} FROM ({sql})"
             return sql
 
         if tool == "velocity.sort":
@@ -371,7 +452,13 @@ class Compiler:
             if keys:
                 part = ", ".join(q(k) for k in keys)
                 op = "= 1" if anchor != "dupe" else "> 1"
-                return f"SELECT * FROM ({inp}) QUALIFY row_number() OVER (PARTITION BY {part}) {op}"
+                # Alteryx: "The first record of each group is shown" on U, "the
+                # remaining records" on D. An unordered row_number() picks an
+                # arbitrary member of the group, so stamp the arrival order first
+                # and rank by it — U is then genuinely the first occurrence.
+                seq = f"SELECT *, row_number() OVER () AS __seq FROM ({inp})"
+                return (f"SELECT * EXCLUDE(__seq) FROM ({seq}) "
+                        f"QUALIFY row_number() OVER (PARTITION BY {part} ORDER BY __seq) {op}")
             return f"SELECT DISTINCT * FROM ({inp})" if anchor != "dupe" else f"SELECT * FROM ({inp}) WHERE FALSE"
 
         if tool == "velocity.summarize":
@@ -435,12 +522,20 @@ class Compiler:
             if tool == "velocity.semijoin":
                 verb = "NOT EXISTS" if cfg.get("mode") == "anti" else "EXISTS"
                 return f"SELECT l.* FROM ({left}) l WHERE {verb} (SELECT 1 FROM ({right}) r WHERE {on})"
+            # Alteryx sorts every Join output by the join fields (documented on
+            # help.alteryx.com); without an ORDER BY a hash join's row order is
+            # nondeterministic run to run.
+            lord = ", ".join(f"l.{q(p['left'])}" for p in pairs)
+            rord = ", ".join(f"r.{q(p['right'])}" for p in pairs)
             if anchor == "left":
-                return f"SELECT l.* FROM ({left}) l WHERE NOT EXISTS (SELECT 1 FROM ({right}) r WHERE {on})"
+                return (f"SELECT l.* FROM ({left}) l WHERE NOT EXISTS (SELECT 1 FROM ({right}) r WHERE {on})"
+                        + (f" ORDER BY {lord}" if lord else ""))
             if anchor == "right":
-                return f"SELECT r.* FROM ({right}) r WHERE NOT EXISTS (SELECT 1 FROM ({left}) l WHERE {on})"
+                return (f"SELECT r.* FROM ({right}) r WHERE NOT EXISTS (SELECT 1 FROM ({left}) l WHERE {on})"
+                        + (f" ORDER BY {rord}" if rord else ""))
             excl = f" EXCLUDE ({rkeys})" if rkeys else ""
-            return f"SELECT l.*, r.*{excl} FROM ({left}) l JOIN ({right}) r ON {on}"
+            return (f"SELECT l.*, r.*{excl} FROM ({left}) l JOIN ({right}) r ON {on}"
+                    + (f" ORDER BY {lord}" if lord else ""))
 
         if tool == "velocity.appendfields":
             t = self.sql_for(*self.inputs(node_id, "target")[0])
@@ -556,8 +651,16 @@ class Compiler:
             # join from all inputs" = inner), join by fields or by record position,
             # duplicate non-key columns auto-renamed with an input suffix.
             srcs = self.inputs(node_id, "input")
-            if len(srcs) < 2:
-                raise CompileError("Join Multiple needs at least 2 inputs.")
+            if not srcs:
+                raise CompileError("Join Multiple needs at least 1 input.")
+            if len(srcs) == 1:
+                # Alteryx accepts a single connection: the output is that input,
+                # sorted by the join fields (the Degrowth workflow wires exactly
+                # this — Join Multiple 155 with one feed).
+                one = self.sql_for(*srcs[0])
+                kbi1 = cfg.get("keysByInput") or [cfg.get("keys") or []]
+                okeys = ", ".join(q(k) for k in (kbi1[0] if kbi1 else []) if k)
+                return f"SELECT * FROM ({one})" + (f" ORDER BY {okeys}" if okeys else "")
             inner = bool(cfg.get("innerOnly"))
             jkind = "JOIN" if inner else "FULL OUTER JOIN"
             sqls = [self.sql_for(sid, sa) for sid, sa in srcs]
@@ -570,21 +673,38 @@ class Compiler:
                     on = f"j{i}.__rn = COALESCE({prev})" if i > 1 else f"j{i}.__rn = j0.__rn"
                     frm += f" {jkind} {parts[i]} j{i} ON {on}"
                 sel = self._joinmulti_select(sqls, [], len(srcs))
-                return f"SELECT {sel} FROM {frm}"
+                rord = "COALESCE(" + ", ".join(f"j{i}.__rn" for i in range(len(parts))) + ")"
+                return f"SELECT {sel} FROM {frm} ORDER BY {rord}"
 
+            # Alteryx joins each input by ITS OWN field list, matched positionally
+            # across inputs (#1 on 'Input_#1_Cust ID', #2 on 'Cust ID', ...).
+            kbi = cfg.get("keysByInput") or []
             keys = [k for k in (cfg.get("keys") or []) if k]
-            if not keys:
+            if not kbi and keys:
+                kbi = [keys] * len(sqls)
+            if not kbi:
+                raise CompileError("Join Multiple: pick at least one key column (or use record-position mode).")
+            # pad with the first input's keys when the config lists fewer inputs
+            while len(kbi) < len(sqls):
+                kbi.append(kbi[0])
+            npos = min(len(k) for k in kbi if k) if any(kbi) else 0
+            if npos == 0:
                 raise CompileError("Join Multiple: pick at least one key column (or use record-position mode).")
             frm = f"({sqls[0]}) j0"
             for i in range(1, len(sqls)):
                 conds = []
-                for k in keys:
-                    prev = ", ".join(f"j{p}.{q(k)}" for p in range(i))
-                    lhs = f"COALESCE({prev})" if i > 1 else f"j0.{q(k)}"
-                    conds.append(f"j{i}.{q(k)} = {lhs}")
+                for p in range(npos):
+                    prev = ", ".join(f"j{x}.{q(kbi[x][p])}" for x in range(i))
+                    lhs = f"COALESCE({prev})" if i > 1 else f"j0.{q(kbi[0][p])}"
+                    conds.append(f"j{i}.{q(kbi[i][p])} = {lhs}")
                 frm += f" {jkind} ({sqls[i]}) j{i} ON {' AND '.join(conds)}"
-            sel = self._joinmulti_select(sqls, keys, len(srcs))
-            return f"SELECT {sel} FROM {frm}"
+            sel = self._joinmulti_select(sqls, kbi, len(srcs))
+            # Alteryx sorts Join Multiple output by the join fields; order by the
+            # COALESCE'd key so full-outer rows from any input sort together.
+            oexprs = ", ".join(
+                "COALESCE(" + ", ".join(f"j{x}.{q(kbi[x][p])}" for x in range(len(sqls))) + ")"
+                for p in range(npos))
+            return f"SELECT {sel} FROM {frm} ORDER BY {oexprs}"
 
         if tool == "velocity.makegroup":
             # Connected components are a GLOBAL graph op that does not fit streaming SQL:
@@ -791,30 +911,46 @@ class Compiler:
 
         if tool == "velocity.arrange":
             # Alteryx Arrange: each record becomes one output row PER row of the
-            # output-fields grid. Column sets align by index; optional Description
-            # column from set-1 field names. Record order preserved.
+            # output-fields grid. Any number of value column sets align by index;
+            # the description column carries the authored row label. Order kept.
             inp = self.one_input(node_id)
             keys = [k for k in (cfg.get("keys") or []) if k]
-            f1 = [c for c in (cfg.get("fields") or cfg.get("data") or []) if c]
-            f2 = [c for c in (cfg.get("fields2") or []) if c]
-            if not f1:
+            sets, heads = [], []
+            for n in range(1, 21):
+                key = "fields" if n == 1 else f"fields{n}"
+                alt = cfg.get("data") if n == 1 else None
+                # Entries are POSITIONAL: Alteryx writes [none] ('') when a grid
+                # row has no field for this column, so blanks must stay in place
+                # as NULL cells — filtering them out shifted every later field up
+                # a row (the Overdue ageing bucket landed on the Outstanding row).
+                cols = list(cfg.get(key) or alt or [])
+                if not any(cols):
+                    if n == 1:
+                        continue
+                    break
+                sets.append(cols)
+                hkey = "header" if n == 1 else f"header{n}"
+                heads.append((cfg.get(hkey) or (f"Value{n}" if n > 1 else "Value")).strip()
+                             or f"Value{n}")
+            if not sets:
                 return f"SELECT * FROM ({inp})"
-            h1 = (cfg.get("header") or "Value").strip() or "Value"
-            h2 = (cfg.get("header2") or "Value2").strip() or "Value2"
             desc_mode = (cfg.get("descMode") or "fieldnames").lower()
             desc_hdr = (cfg.get("descHeader") or "Description").strip() or "Description"
-            nrows = max(len(f1), len(f2) if f2 else 0)
+            labels = cfg.get("labels") or []
+            nrows = max(len(c) for c in sets)
             branches = []
             for i in range(nrows):
                 cells = [f"t.{q(k)}" for k in keys]
                 if desc_mode != "none":
-                    label = f1[i] if i < len(f1) else (f2[i] if i < len(f2) else "")
+                    if desc_mode == "labels" and i < len(labels):
+                        label = labels[i]
+                    else:
+                        label = next((c[i] for c in sets if i < len(c) and c[i]), "")
                     cells.append(f"'{_sql_lit(label)}' AS {q(desc_hdr)}")
-                v1 = f"CAST(t.{q(f1[i])} AS VARCHAR)" if i < len(f1) else "NULL"
-                cells.append(f"{v1} AS {q(h1)}")
-                if f2:
-                    v2 = f"CAST(t.{q(f2[i])} AS VARCHAR)" if i < len(f2) else "NULL"
-                    cells.append(f"{v2} AS {q(h2)}")
+                for cols, hdr in zip(sets, heads):
+                    v = (f"CAST(t.{q(cols[i])} AS VARCHAR)"
+                         if i < len(cols) and cols[i] else "NULL")
+                    cells.append(f"{v} AS {q(hdr)}")
                 branches.append(f"SELECT t.__rn, {i} AS __seq, {', '.join(cells)} FROM __arr t")
             union = " UNION ALL ".join(branches)
             return (f"WITH __arr AS (SELECT *, row_number() OVER () AS __rn FROM ({inp})) "
@@ -1416,10 +1552,61 @@ class Compiler:
             checks = " AND ".join(f"({q(c)} IS NOT DISTINCT FROM {q(c)})" for c in req)
             return f"SELECT * FROM ({inp}) WHERE {checks}"
 
+        if tool == "velocity.table":
+            # Alteryx's Table tool CONSUMES records: grouped, it emits one record
+            # per group holding the group fields + the Table snippet; ungrouped it
+            # emits a single record. Passing the input rows through instead made a
+            # per-dealer join downstream see 33k arrange rows with no key column.
+            inp = self.one_input(node_id)
+            snip = q(cfg.get("outputField") or "Table")
+            gflist = cfg.get("groupFields") or ([cfg["groupBy"]] if cfg.get("groupBy") else [])
+            if gflist:
+                gcols = ", ".join(q(g) for g in gflist)
+                return (f"SELECT DISTINCT {gcols}, CAST(NULL AS VARCHAR) AS {snip} "
+                        f"FROM ({inp})")
+            return f"SELECT CAST(NULL AS VARCHAR) AS {snip} FROM ({inp}) LIMIT 1"
+
         # default: pass-through the first input if any
         srcs = self.inputs(node_id, "input")
         if srcs:
+            base = f"SELECT * FROM ({self.sql_for(*srcs[0])})"
+            # A reporting tool appends its snippet FIELD to the record (Alteryx's
+            # per-record model): Report Text writes cfg.outputField / attachField,
+            # Table writes its output field, Layout writes 'Layout'. The snippet
+            # itself renders in the report path; the data plane only needs the
+            # column to EXIST so downstream Selects and joins bind.
+            snip = None
+            if tool == "velocity.textbox":
+                snip = cfg.get("attachField") or cfg.get("outputField")
+            elif tool == "velocity.table":
+                snip = cfg.get("outputField") or "Table"
+            elif tool == "velocity.layout":
+                snip = "Layout"
+            if snip:
+                have = set()
+                if self.probe is not None:
+                    try:
+                        have = {m["name"] for m in self.probe(base)}
+                    except Exception:  # noqa: BLE001
+                        have = set()
+                if snip not in have:
+                    return f"SELECT *, CAST(NULL AS VARCHAR) AS {q(snip)} FROM ({base})"
+            return base
+        if tool == "velocity.placeholder":
+            # Stand-in for a tool an import could not translate (an Alteryx macro,
+            # or a plugin with no Velocity equivalent). It keeps the graph CONNECTED
+            # so every other branch still compiles and runs: with an input it passes
+            # records through untouched; with none it is a dead source and says so.
+            label = cfg.get("originalTool") or "an unsupported tool"
+            srcs = self.inputs(node_id, "input")
+            if not srcs:
+                raise CompileError(
+                    f"This step was {label} in the imported workflow and has no Velocity "
+                    f"equivalent. It produces no data, so anything downstream of it cannot "
+                    f"run — replace it with a native tool. The rest of the workflow is "
+                    f"unaffected.")
             return f"SELECT * FROM ({self.sql_for(*srcs[0])})"
+
         raise CompileError(f"Tool '{tool}' is not supported by the SQL engine yet")
 
     def _dq_cond(self, tool: str, cfg: dict) -> str:

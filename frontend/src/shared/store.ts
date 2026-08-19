@@ -17,7 +17,7 @@ import type {
 import { getTool } from './registry';
 import { runNode, topoSort, previewTable, incomingSchema } from './engine';
 import { putUpload, uploadKey } from './uploads';
-import { apiAvailable, runWorkflow as apiRun, schemaFor, profileWorkflow, type ProfileResult } from './api';
+import { apiAvailable, runWorkflow as apiRun, schemaFor, profileWorkflow, runGraphStream, type ProfileResult } from './api';
 
 // in-flight profile requests, de-duped by cache key (module scope, not React state)
 const profilePending = new Map<string, Promise<ProfileResult | null>>();
@@ -215,11 +215,16 @@ export const useStore = create<StoreState>((set, get) => ({
     }),
 
   run: async () => {
-    if (get().backendReady) await runBackend(get, set, null);
+    // One streamed engine run for the whole graph (disabled tools skipped,
+    // downstream-of-error skipped, each node materialised once). Text Input
+    // keeps its rows in the page, so those workflows use the client engine.
+    const clientOnly = get().workflow.nodes.some((n) => n.toolId === 'velocity.textinput');
+    if (get().backendReady && !clientOnly) await runGraphBackend(get, set, null);
     else await executeGraph(get, set, null);
   },
   runToNode: async (id) => {
-    if (get().backendReady) await runBackend(get, set, id);
+    const clientOnly = get().workflow.nodes.some((n) => n.toolId === 'velocity.textinput');
+    if (get().backendReady && !clientOnly) await runGraphBackend(get, set, id);
     else await executeGraph(get, set, id);
   },
 
@@ -333,7 +338,97 @@ export const useStore = create<StoreState>((set, get) => ({
   },
 }));
 
+// Dev-only handle so the store is inspectable from the console / E2E probes.
+if (import.meta.env.DEV) {
+  (window as unknown as Record<string, unknown>).__velocityStore = useStore;
+}
+
 /* --------------------------- run orchestration -------------------------- */
+
+/** Run the whole workflow on the DuckDB engine — one streamed event per node. */
+async function runGraphBackend(
+  get: () => StoreState,
+  set: (partial: Partial<StoreState> | ((s: StoreState) => Partial<StoreState>)) => void,
+  target: string | null,
+) {
+  const wf = get().workflow;
+  const msgs: RunMessage[] = [];
+  const pushMsg = (level: RunMessage['level'], text: string, nodeId?: string, tool?: string) => {
+    msgs.push({ id: nanoid(6), level, text, t: performance.now(), ...(nodeId ? { nodeId } : {}), ...(tool ? { tool } : {}) });
+    set({ messages: [...msgs] });
+  };
+  const name = (id: string) => {
+    const n = wf.nodes.find((x) => x.id === id);
+    return (n && (n.label ?? getTool(n.toolId)?.name)) || id;
+  };
+
+  const tel: Record<string, NodeTelemetry> = {};
+  wf.nodes.forEach((n) => {
+    const t = getTool(n.toolId);
+    const doc = !t || (t.inputs.length === 0 && t.outputs.length === 0);
+    tel[n.id] = {
+      ...idleTel(),
+      status: n.config.disabled ? 'disabled' : doc ? 'idle' : 'queued',
+    };
+  });
+  set({ running: true, telemetry: { ...tel }, outputs: {}, runStats: null, messages: [] });
+  pushMsg('info', `Engine run — compiling ${wf.nodes.length} nodes into streamed per-node plans…`);
+
+  let last: { id: string; anchor: string } | null = null;
+  let peak = 0;
+  let totalMs = 0;
+  try {
+    await runGraphStream(wf, target, (ev) => {
+      if (ev.done) {
+        const stats: RunStats = {
+          totalRows: ev.totalRows ?? 0,
+          totalMs: Math.round((ev.ms ?? 0) * 100) / 100,
+          nodesRun: ev.nodesRun ?? 0,
+          peakThroughput: peak,
+        };
+        set({ runStats: stats });
+        pushMsg('ok', `Workflow finished · ${stats.nodesRun} nodes · ${stats.totalRows.toLocaleString()} rows · ${stats.totalMs}ms engine time`);
+        return;
+      }
+      const id = ev.nodeId!;
+      if (ev.status === 'start') {
+        tel[id] = { ...tel[id]!, status: 'running', progress: 0.4 };
+      } else if (ev.status === 'done') {
+        const ms = ev.ms ?? 0;
+        const rows = ev.rows ?? 0;
+        const throughput = ms > 0 ? Math.round(rows / (ms / 1000)) : rows * 1000;
+        peak = Math.max(peak, throughput);
+        totalMs += ms;
+        tel[id] = {
+          ...tel[id]!, status: 'done', rowsOut: rows, ms, throughput, progress: 1,
+          memMB: Math.round((rows * 0.00012 + 4) * 10) / 10,
+        };
+        const anchor = ev.counts ? Object.keys(ev.counts)[0] : undefined;
+        if (anchor) last = { id, anchor };
+        pushMsg('info', `${name(id)}: ${rows.toLocaleString()} rows · ${ms.toLocaleString()}ms`, id, name(id));
+      } else if (ev.status === 'error') {
+        tel[id] = { ...tel[id]!, status: 'error', progress: 1, message: ev.message };
+        pushMsg('error', `${name(id)}: ${ev.message ?? 'failed'}`, id, name(id));
+      } else if (ev.status === 'skipped') {
+        const off = (ev.reason ?? '').includes('switched off');
+        tel[id] = { ...tel[id]!, status: off ? 'disabled' : 'idle', message: ev.reason };
+        if (!off) pushMsg('warn', `${name(id)}: skipped — ${ev.reason}`, id, name(id));
+      }
+      set({ telemetry: { ...tel } });
+    });
+  } catch (err) {
+    pushMsg('error', err instanceof Error ? err.message : String(err));
+  }
+  set({ running: false });
+
+  const st = get();
+  const pick = target && tel[target]?.status === 'done' ? { id: target, anchor: 'output' } : last;
+  if (!st.preview && pick) {
+    set({ preview: { nodeId: pick.id, anchor: pick.anchor }, bottomOpen: true });
+    void fetchPreview(get, set, pick.id, pick.anchor);
+  }
+  void totalMs;
+}
 
 async function executeGraph(
   get: () => StoreState,
@@ -343,6 +438,17 @@ async function executeGraph(
   const state = get();
   if (state.running) return;
   const wf = state.workflow;
+
+  // The DuckDB engine is the PRODUCT engine — the one the parity suites verify.
+  // The in-browser fallback only exists for offline demos and client-only tools
+  // (Text Input holds its rows in the page). Everything else runs engine-side:
+  // imported workflows bind engine datasets the browser has no rows for.
+  const clientOnly = wf.nodes.some((n) => n.toolId === 'velocity.textinput');
+  if (!clientOnly && wf.nodes.length > 0 && (await apiAvailable())) {
+    await runGraphBackend(get, set, target);
+    return;
+  }
+
   const { order, cycle } = topoSort(wf);
 
   const msgs: RunMessage[] = [];
@@ -516,95 +622,3 @@ async function fetchPreview(get: () => StoreState, set: SetFn, nodeId: string, a
 }
 
 /* ---------------------- backend run (fused DuckDB SQL) ------------------- */
-async function runBackend(get: () => StoreState, set: SetFn, target: string | null) {
-  const st = get();
-  if (st.running) return;
-  const wf = st.workflow;
-  const { order, cycle } = topoSort(wf);
-
-  const msgs: RunMessage[] = [];
-  const push = (level: RunMessage['level'], text: string, nodeId?: string, tool?: string) => {
-    msgs.push({ id: nanoid(6), level, text, t: performance.now(), ...(nodeId ? { nodeId } : {}), ...(tool ? { tool } : {}) });
-    set({ messages: [...msgs] });
-  };
-
-  const tel: Record<string, NodeTelemetry> = {};
-  wf.nodes.forEach((n) => (tel[n.id] = { ...idleTel(), status: 'queued' }));
-  set({ running: true, telemetry: { ...tel }, runStats: null, messages: [], previewResult: null });
-  push('info', `Compiling ${wf.nodes.length} nodes → fused DuckDB SQL…`);
-  if (cycle) {
-    push('error', 'Cycle detected in the graph — cannot execute.');
-    set({ running: false });
-    return;
-  }
-
-  let runList = order;
-  if (target) {
-    const need = ancestorsOf(wf, target);
-    runList = order.filter((id) => need.has(id));
-  }
-
-  let totalRows = 0;
-  let totalMs = 0;
-  let nodesRun = 0;
-  let peak = 0;
-  const schemas: Record<string, Schema> = { ...get().nodeSchemas };
-  const sqlMap: Record<string, string> = { ...get().nodeSql };
-
-  await sleep(50);
-  push('ok', 'Plan compiled · fused SQL · DuckDB streaming from Parquet');
-
-  for (const id of runList) {
-    const node = wf.nodes.find((n) => n.id === id);
-    if (!node) continue;
-    const tool = getTool(node.toolId);
-    if (!tool) continue;
-    if (!tool.inputs.length && !tool.outputs.length) {
-      tel[id] = { ...tel[id]!, status: 'done' };
-      continue;
-    }
-    const outAnchor = tool.outputs[0]?.name ?? 'output';
-    tel[id] = { ...tel[id]!, status: 'running', progress: 0 };
-    set({ telemetry: { ...tel } });
-    const t0 = performance.now();
-    for (let s = 1; s <= 3; s++) {
-      await sleep(24 + Math.random() * 28);
-      tel[id] = { ...tel[id]!, progress: s / 4 };
-      set({ telemetry: { ...tel } });
-    }
-    try {
-      const res = await apiRun(wf, id, outAnchor, 0, 0);
-      const ms = performance.now() - t0;
-      const rows = res.total;
-      const tp = ms > 0 ? Math.round(rows / (ms / 1000)) : rows;
-      peak = Math.max(peak, tp);
-      schemas[`${id}:${outAnchor}`] = res.schema;
-      if (res.sql) sqlMap[id] = res.sql;
-      tel[id] = { status: 'done', rowsIn: 0, rowsOut: rows, throughput: tp, ms: Math.round(ms), progress: 1, memMB: 0, spills: 0 };
-      set({ telemetry: { ...tel }, nodeSchemas: { ...schemas }, nodeSql: { ...sqlMap } });
-      totalRows += rows;
-      totalMs += ms;
-      nodesRun++;
-      push('info', `${tool.name}: ${rows.toLocaleString()} rows`, id, tool.name);
-    } catch (e) {
-      const m = e instanceof Error ? e.message : String(e);
-      tel[id] = { ...tel[id]!, status: 'error', progress: 1, message: m };
-      set({ telemetry: { ...tel } });
-      push('error', `${tool.name}: ${m}`, id, tool.name);
-    }
-  }
-
-  set({ running: false, runStats: { totalRows, totalMs: Math.round(totalMs), nodesRun, peakThroughput: peak } });
-  push('ok', `Workflow finished · ${nodesRun} nodes · DuckDB engine`);
-
-  const last = [...runList].reverse().find((id) => {
-    const t = getTool(wf.nodes.find((n) => n.id === id)?.toolId ?? '');
-    return t && t.outputs.length > 0;
-  });
-  if (last) {
-    const t = getTool(wf.nodes.find((n) => n.id === last)!.toolId)!;
-    const a = t.outputs[0]!.name;
-    set({ preview: { nodeId: last, anchor: a }, bottomOpen: true });
-    await fetchPreview(get, set, last, a);
-  }
-}

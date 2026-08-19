@@ -189,13 +189,19 @@ class CompileError(Exception):
 
 class Compiler:
     def __init__(self, workflow: dict, resolve_source: Callable[[str], str],
-                 probe: "Callable[[str, bool], list[dict]] | None" = None):
+                 probe: "Callable[[str, bool], list[dict]] | None" = None,
+                 overrides: "dict[tuple[str, str], str] | None" = None):
         self.nodes = {n["id"]: n for n in workflow.get("nodes", [])}
         self.edges = workflow.get("edges", [])
         self.resolve = resolve_source
         # probe(sql, stats) -> [{"name","type","nonnull"?}] — lets schema-aware tools
         # (Data Cleansing) know column types / all-null columns at compile time.
         self.probe = probe
+        # overrides[(node_id, anchor)] = SQL to use INSTEAD of compiling that
+        # node — the graph runner materialises each node once as a temp table
+        # and points downstream compiles at it, so a 127-node chain costs the
+        # sum of its nodes instead of recompiling every prefix.
+        self.overrides = overrides or {}
         self._stack: set[tuple[str, str]] = set()
 
     def inputs(self, node_id: str, anchor: str) -> list[tuple[str, str]]:
@@ -264,6 +270,8 @@ class Compiler:
 
     def sql_for(self, node_id: str, anchor: str) -> str:
         key = (node_id, anchor)
+        if key in self.overrides:
+            return self.overrides[key]
         if key in self._stack:
             raise CompileError("Cycle detected")
         self._stack.add(key)
@@ -1679,5 +1687,6 @@ class Compiler:
 
 
 def compile_workflow(workflow: dict, node_id: str, anchor: str, resolve_source: Callable[[str], str],
-                     probe: "Callable[[str, bool], list[dict]] | None" = None) -> str:
-    return Compiler(workflow, resolve_source, probe).sql_for(node_id, anchor)
+                     probe: "Callable[[str, bool], list[dict]] | None" = None,
+                     overrides: "dict[tuple[str, str], str] | None" = None) -> str:
+    return Compiler(workflow, resolve_source, probe, overrides).sql_for(node_id, anchor)

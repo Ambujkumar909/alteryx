@@ -56,6 +56,53 @@ export async function apiAvailable(): Promise<boolean> {
   return available;
 }
 
+/* ---- whole-workflow run: one streamed NDJSON event per node ------------- */
+
+export interface GraphRunEvent {
+  nodeId?: string;
+  status?: 'start' | 'done' | 'error' | 'skipped';
+  rows?: number;
+  counts?: Record<string, number>;
+  ms?: number;
+  message?: string;
+  reason?: string;
+  done?: boolean;
+  nodesRun?: number;
+  totalRows?: number;
+}
+
+/** Run the whole workflow on the engine; onEvent fires per streamed line. */
+export async function runGraphStream(
+  workflow: unknown,
+  target: string | null,
+  onEvent: (ev: GraphRunEvent) => void,
+): Promise<void> {
+  const res = await fetch(`${BASE}/api/run/graph`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ workflow, target }),
+  });
+  if (!res.ok || !res.body) {
+    throw new Error((await res.text().catch(() => '')) || `Engine error ${res.status}`);
+  }
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let buf = '';
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let nl = buf.indexOf('\n');
+    while (nl >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (line) onEvent(JSON.parse(line) as GraphRunEvent);
+      nl = buf.indexOf('\n');
+    }
+  }
+  if (buf.trim()) onEvent(JSON.parse(buf) as GraphRunEvent);
+}
+
 export function apiBase(): string {
   return BASE;
 }
@@ -380,6 +427,7 @@ export interface YxmdUnresolved {
   nodeId: string;
   path: string;
   sheet: string;
+  kind?: 'image' | 'dataset';
 }
 export interface YxmdImport {
   name: string;

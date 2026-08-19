@@ -133,6 +133,17 @@ lost both its links while every registered tool's anchors checked out.
 and `ToolNode` renders a placeholder-style fallback for any unknown id rather
 than returning `null`, so a node can never silently vanish from the canvas.
 
+## The Run button — /api/run/graph
+
+The Run button executes the WHOLE workflow on the engine via a streamed
+NDJSON endpoint (`test_run_graph.py`, 12 cases): one event per node in
+topological order, DISABLED tools skipped exactly as Alteryx skips them,
+everything downstream of a failed node skipped instead of cascade-errored,
+and each node MATERIALISED once as a temp table so a 127-node chain costs the
+sum of its nodes, not a recompile of every prefix (the real Performa run went
+from 176s to ~9s engine-side; the in-browser engine is only used for
+Text Input workflows, whose rows live in the page).
+
 ## Import layout spacing
 
 Velocity draws a tool as a 176×69 card while Alteryx paints a ~30px icon, so

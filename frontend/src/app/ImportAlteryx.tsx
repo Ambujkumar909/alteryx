@@ -18,6 +18,7 @@ export function ImportAlteryx({ result, onClose }: { result: YxmdImport; onClose
   const loadWorkflow = useStore((s) => s.loadWorkflow);
   const registerBackendDataset = useStore((s) => s.registerBackendDataset);
   const [bound, setBound] = useState<Record<string, string>>({});
+  const [boundLogo, setBoundLogo] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const pickFor = useRef<string | null>(null);
@@ -25,8 +26,17 @@ export function ImportAlteryx({ result, onClose }: { result: YxmdImport; onClose
 
   const browse = (nodeId: string) => {
     pickFor.current = nodeId;
+    if (fileRef.current) {
+      // set before click — a ref change alone would not re-render the accept attr
+      fileRef.current.accept = isImage(nodeId)
+        ? '.jpg,.jpeg,.png,.gif,.webp,.bmp'
+        : '.csv,.tsv,.txt,.tab,.psv,.json,.ndjson,.xlsx,.xls,.xlsb,.xlsm,.ods,.parquet';
+    }
     fileRef.current?.click();
   };
+
+  const isImage = (nodeId: string) =>
+    result.unresolvedInputs.find((u) => u.nodeId === nodeId)?.kind === 'image';
 
   const onFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -36,11 +46,48 @@ export function ImportAlteryx({ result, onClose }: { result: YxmdImport; onClose
     setBusy(nodeId);
     setError(null);
     try {
-      const info = await uploadDataset(file);
-      registerBackendDataset(info.id, info.name, info.rows, info.columns.length);
-      setBound((b) => ({ ...b, [nodeId]: info.id }));
+      if (isImage(nodeId)) {
+        // A header logo is an IMAGE, not a dataset: it must reach the render
+        // engine inline (a browser URL is unreachable from the PDF renderer),
+        // so it binds as a data URI straight onto the node's logo config.
+        const uri = await new Promise<string>((res, rej) => {
+          const r = new FileReader();
+          r.onload = () => res(String(r.result));
+          r.onerror = () => rej(new Error('Could not read that image.'));
+          r.readAsDataURL(file);
+        });
+        setBoundLogo((b) => ({ ...b, [nodeId]: uri }));
+      } else {
+        const info = await uploadDataset(file);
+        registerBackendDataset(info.id, info.name, info.rows, info.columns.length);
+        setBound((b) => ({ ...b, [nodeId]: info.id }));
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not read that file.');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  // One-click bind for the logo Velocity already ships: the D'Decor mark
+  // extracted from the reference reports (the same image the workflows use).
+  const useBundledLogo = async (nodeId: string) => {
+    setBusy(nodeId);
+    setError(null);
+    try {
+      const blob = await fetch('/assets/ddecor-logo.png').then((r) => {
+        if (!r.ok) throw new Error('Bundled logo not found.');
+        return r.blob();
+      });
+      const uri = await new Promise<string>((res, rej) => {
+        const r = new FileReader();
+        r.onload = () => res(String(r.result));
+        r.onerror = () => rej(new Error('Could not read the bundled logo.'));
+        r.readAsDataURL(blob);
+      });
+      setBoundLogo((b) => ({ ...b, [nodeId]: uri }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not load the bundled logo.');
     } finally {
       setBusy(null);
     }
@@ -49,9 +96,12 @@ export function ImportAlteryx({ result, onClose }: { result: YxmdImport; onClose
   const open = () => {
     const wf: Workflow = {
       name: result.name,
-      nodes: result.nodes.map((n) =>
-        bound[n.id] ? { ...n, config: { ...n.config, source: bound[n.id] } } : n,
-      ),
+      nodes: result.nodes.map((n) => {
+        let cfg = n.config;
+        if (bound[n.id]) cfg = { ...cfg, source: bound[n.id] };
+        if (boundLogo[n.id]) cfg = { ...cfg, logo: boundLogo[n.id] };
+        return cfg === n.config ? n : { ...n, config: cfg };
+      }),
       edges: result.edges,
     } as unknown as Workflow;
     loadWorkflow(wf);
@@ -59,7 +109,7 @@ export function ImportAlteryx({ result, onClose }: { result: YxmdImport; onClose
   };
 
   const inputs = result.unresolvedInputs;
-  const doneCount = inputs.filter((u) => bound[u.nodeId]).length;
+  const doneCount = inputs.filter((u) => bound[u.nodeId] || boundLogo[u.nodeId]).length;
 
   return (
     <div className="v-modal-back" onClick={onClose}>
@@ -98,19 +148,32 @@ export function ImportAlteryx({ result, onClose }: { result: YxmdImport; onClose
                         {u.sheet && <em> · sheet {u.sheet}</em>}
                         <span className="v-bindpath">{u.path}</span>
                       </div>
-                      {bound[u.nodeId] ? (
+                      {bound[u.nodeId] || boundLogo[u.nodeId] ? (
                         <span className="v-bound">
                           <Icon name="Check" size={13} /> bound
                         </span>
                       ) : (
-                        <button
-                          className="v-btn"
-                          disabled={busy === u.nodeId}
-                          onClick={() => browse(u.nodeId)}
-                        >
-                          <Icon name="FolderOpen" size={13} />
-                          {busy === u.nodeId ? 'Loading…' : 'Browse…'}
-                        </button>
+                        <span className="v-bindbtns">
+                          {u.kind === 'image' && (
+                            <button
+                              className="v-btn"
+                              disabled={busy === u.nodeId}
+                              onClick={() => useBundledLogo(u.nodeId)}
+                              title="Bind the D'Decor mark Velocity ships (the logo the reference reports use)"
+                            >
+                              <Icon name="Sparkles" size={13} />
+                              Use report logo
+                            </button>
+                          )}
+                          <button
+                            className="v-btn"
+                            disabled={busy === u.nodeId}
+                            onClick={() => browse(u.nodeId)}
+                          >
+                            <Icon name="FolderOpen" size={13} />
+                            {busy === u.nodeId ? 'Loading…' : 'Browse…'}
+                          </button>
+                        </span>
                       )}
                     </li>
                   );

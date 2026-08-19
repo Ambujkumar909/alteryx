@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 import shutil
 import uuid
 import xml.etree.ElementTree as ET
@@ -1659,6 +1660,159 @@ def run(req: RunRequest) -> dict[str, Any]:
     payload = _arrow_to_payload(arr, total)
     payload["sql"] = sql
     return payload
+
+
+class RunGraphRequest(BaseModel):
+    workflow: dict
+    target: str | None = None      # run only this node's ancestors (Run-to-node)
+
+
+@app.post("/api/run/graph")
+def run_graph(req: RunGraphRequest):
+    """Execute the WHOLE workflow on the engine, streaming one NDJSON event per
+    node in topological order.
+
+    This is what the Run button calls: the browser holds no rows (datasets live
+    engine-side) so the run has to happen here — the same compiled SQL the
+    preview pane and the parity suites execute. Per node the engine compiles its
+    chain and counts the output; DISABLED tools are skipped exactly as Alteryx
+    skips them, and everything downstream of a failed node is skipped instead of
+    piling up cascade errors.
+    """
+    from fastapi.responses import StreamingResponse
+    from .yxmd import OUT_DEFAULT
+
+    DOC = ("velocity.comment", "velocity.container")
+
+    def gen():
+        c = con()
+        try:
+            wf0 = req.workflow
+            register_views(c, _wf_ids(wf0))
+            wf2 = _expand_batch_macros(c, wf0)
+            register_makegroups(c, wf2)
+            nodes = {n["id"]: n for n in wf2.get("nodes", [])}
+            edges = wf2.get("edges", [])
+
+            # Kahn topological order over the EXPANDED graph
+            indeg = {i: 0 for i in nodes}
+            for e in edges:
+                if e["source"] in nodes and e["target"] in nodes:
+                    indeg[e["target"]] += 1
+            order = [i for i in nodes if indeg[i] == 0]
+            seen = set(order)
+            qi = 0
+            while qi < len(order):
+                cur = order[qi]
+                qi += 1
+                for e in edges:
+                    if e["source"] != cur or e["target"] not in nodes:
+                        continue
+                    indeg[e["target"]] -= 1
+                    if indeg[e["target"]] == 0 and e["target"] not in seen:
+                        seen.add(e["target"])
+                        order.append(e["target"])
+            if req.target and req.target in nodes:
+                need = {req.target}
+                changed = True
+                while changed:
+                    changed = False
+                    for e in edges:
+                        if e["target"] in need and e["source"] not in need:
+                            need.add(e["source"])
+                            changed = True
+                order = [i for i in order if i in need]
+
+            def anchors_of(nid: str) -> list[str]:
+                outs = sorted({e["sourceAnchor"] for e in edges if e["source"] == nid})
+                if outs:
+                    return outs
+                return [OUT_DEFAULT.get(nodes[nid].get("toolId", ""), "output")]
+
+            def consumed(nid: str, anchor: str) -> bool:
+                return any(e["source"] == nid and e["sourceAnchor"] == anchor
+                           for e in edges)
+
+            # Each finished node is MATERIALISED as a temp table and every
+            # downstream compile reads it via an override — the run costs the
+            # sum of the nodes, not a recompile of every prefix chain.
+            overrides: dict[tuple[str, str], str] = {}
+            dead: set[str] = set()          # nodes downstream of an error
+            t_all = time.perf_counter()
+            total_rows = 0
+            nodes_run = 0
+            for nid in order:
+                n = nodes.get(nid)
+                if n is None:
+                    continue
+                tool = n.get("toolId", "")
+                cfg = n.get("config") or {}
+                if tool in DOC:
+                    continue
+                if cfg.get("disabled"):
+                    yield json.dumps({"nodeId": nid, "status": "skipped",
+                                      "reason": "switched off (disabled container)"}) + "\n"
+                    continue
+                if nid in dead:
+                    yield json.dumps({"nodeId": nid, "status": "skipped",
+                                      "reason": "upstream error"}) + "\n"
+                    continue
+                yield json.dumps({"nodeId": nid, "status": "start"}) + "\n"
+                t0 = time.perf_counter()
+                counts: dict[str, int] = {}
+                err = None
+                for anchor in anchors_of(nid):
+                    try:
+                        register_indb(c, wf2, nid)
+                        register_predictive(c, wf2, nid)
+                        sql = compile_workflow(wf2, nid, anchor,
+                                               lambda s: view_name(s.replace("upload:", "")),
+                                               probe=_make_probe(c),
+                                               overrides=overrides)
+                        if consumed(nid, anchor):
+                            tbl = "_g_" + re.sub(r"\W", "_", f"{nid}_{anchor}")
+                            c.execute(f'CREATE OR REPLACE TEMP TABLE "{tbl}" AS ({sql})')
+                            counts[anchor] = c.execute(
+                                f'SELECT count(*) FROM "{tbl}"').fetchone()[0]
+                            overrides[(nid, anchor)] = f'SELECT * FROM "{tbl}"'
+                        else:
+                            counts[anchor] = c.execute(
+                                f"SELECT count(*) FROM ({sql}) _q").fetchone()[0]
+                    except (CompileError, VelError) as e:
+                        err = str(e)
+                        break
+                    except Exception as e:  # noqa: BLE001
+                        err = f"Query error: {e}"
+                        break
+                ms = round((time.perf_counter() - t0) * 1000, 1)
+                if err is not None:
+                    dead.update(_descendants(edges, nid))
+                    yield json.dumps({"nodeId": nid, "status": "error",
+                                      "message": err[:500], "ms": ms}) + "\n"
+                else:
+                    rows_out = max(counts.values()) if counts else 0
+                    total_rows += rows_out
+                    nodes_run += 1
+                    yield json.dumps({"nodeId": nid, "status": "done",
+                                      "rows": rows_out, "counts": counts,
+                                      "ms": ms}) + "\n"
+            yield json.dumps({"done": True, "nodesRun": nodes_run,
+                              "totalRows": total_rows,
+                              "ms": round((time.perf_counter() - t_all) * 1000, 1)}) + "\n"
+        finally:
+            c.close()
+
+    return StreamingResponse(gen(), media_type="application/x-ndjson")
+
+
+def _descendants(edges: list, nid: str) -> "set[str]":
+    out = set()
+    frontier = {nid}
+    while frontier:
+        nxt = {e["target"] for e in edges if e["source"] in frontier} - out
+        out |= nxt
+        frontier = nxt
+    return out
 
 
 class InDbWriteRequest(BaseModel):

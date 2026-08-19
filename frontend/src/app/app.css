@@ -533,11 +533,11 @@
 /* ---------------------- Alteryx import: binding panel ---------------------- */
 .v-modal-back{position:fixed;inset:0;background:rgba(10,8,16,.62);backdrop-filter:blur(3px);
   display:flex;align-items:center;justify-content:center;z-index:900;padding:24px}
-.v-modal{background:var(--v-surface);border:1px solid var(--v-border);border-radius:12px;
+.v-modal{background:var(--v-bg-elevated);border:1px solid var(--v-line);border-radius:12px;
   width:min(680px,100%);max-height:min(80vh,720px);display:flex;flex-direction:column;
   box-shadow:0 24px 64px rgba(0,0,0,.45)}
 .v-modal-hd{display:flex;gap:12px;align-items:flex-start;padding:16px 18px;
-  border-bottom:1px solid var(--v-border)}
+  border-bottom:1px solid var(--v-line)}
 .v-modal-hd h2{font-size:15px;font-weight:600}
 .v-modal-hd p{font-size:12px;color:var(--v-text-dim);margin-top:2px}
 .v-modal-hd>button{margin-left:auto}
@@ -549,7 +549,7 @@
 .v-hint{font-size:12px;color:var(--v-text-dim);line-height:1.5;margin-bottom:10px}
 .v-bindlist{list-style:none;display:flex;flex-direction:column;gap:6px}
 .v-bindlist li{display:flex;align-items:center;gap:12px;padding:8px 10px;
-  border:1px solid var(--v-border);border-radius:8px}
+  border:1px solid var(--v-line);border-radius:8px}
 .v-bindname{min-width:0;flex:1}
 .v-bindname strong{font-size:13px;font-weight:600}
 .v-bindname em{font-size:12px;color:var(--v-text-dim);font-style:normal}
@@ -561,8 +561,9 @@
   padding-left:14px;position:relative}
 .v-issues li::before{content:'•';position:absolute;left:2px;color:var(--v-brand)}
 .v-err{margin-top:12px;font-size:12px;color:#ff8080}
+.v-bindbtns{display:flex;gap:8px;flex-shrink:0}
 .v-modal-ft{display:flex;justify-content:flex-end;gap:8px;padding:12px 18px;
-  border-top:1px solid var(--v-border)}
+  border-top:1px solid var(--v-line)}
 .v-toast-err{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);z-index:950;
   background:#3a1420;border:1px solid #7a2740;color:#ffc9d2;font-size:12px;
   padding:9px 14px;border-radius:8px;cursor:pointer}

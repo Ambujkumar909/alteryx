@@ -214,4 +214,25 @@ S.run(T, 'dry run sends NOTHING', lambda:
 S.run(T, 'invalid address is skipped, not sent', lambda:
       isinstance(_mail(base).get('skipped'), list), True)
 
+# KILL SWITCH: even with dryRun=false AND an smtpHost set, the server must NOT
+# send while outbound email is disabled (VELOCITY_ALLOW_EMAIL != 1). The .yxmd
+# recipient lists are live D'Decor customers — an accidental send is impossible.
+def _try_send(cfg):
+    w, s = wf_src()
+    t = w.node('velocity.table', {})
+    w.edge(s, t)
+    e = w.node('velocity.emailsend', cfg)
+    w.edge(t, e)
+    return _post_json('/api/report/email',
+                      {'workflow': w.json(), 'nodeId': e, 'dryRun': False})
+
+_hot = {**base, 'smtpHost': 'smtp.example.invalid', 'smtpPort': '25'}
+S.run(T, 'KILL SWITCH: dryRun=false + smtpHost still does not send', lambda:
+      _try_send(_hot).get('dryRun'), True,
+      'outbound email is off by default (VELOCITY_ALLOW_EMAIL)')
+S.run(T, 'KILL SWITCH: response flags email disabled', lambda:
+      _try_send(_hot).get('emailDisabled'), True)
+S.run(T, 'KILL SWITCH: nothing was sent', lambda:
+      _try_send(_hot).get('sent', 0), 0)
+
 sys.exit(1 if S.summary() else 0)

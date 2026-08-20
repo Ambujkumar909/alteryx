@@ -2230,7 +2230,9 @@ class EmailRequest(BaseModel):
 def email_report(req: EmailRequest, request: Request) -> dict[str, Any]:
     security.assert_workflow_access(req.workflow, _user(request))
     security.audit("email.requested", _user(request),
-                   {"dryRun": bool(getattr(req, "dryRun", True))}, request)
+                   {"dryRun": bool(getattr(req, "dryRun", True)),
+                    "emailEnabled": os.environ.get("VELOCITY_ALLOW_EMAIL", "") == "1"},
+                   request)
     """Email tool: render this node's report chain and send it via SMTP.
     SMTP settings live on the node config (smtpHost/smtpPort/smtpUser/smtpPass/
     fromAddr/encryption) — Alteryx-style 'runs as the last tool'."""
@@ -2246,6 +2248,14 @@ def email_report(req: EmailRequest, request: Request) -> dict[str, Any]:
     if not node or node.get("toolId") != "velocity.emailsend":
         raise HTTPException(400, "Not an Email tool node.")
     cfg = node.get("config", {}) or {}
+    # HARD KILL-SWITCH: outbound email is OFF unless VELOCITY_ALLOW_EMAIL=1.
+    # When off, the endpoint always behaves as a dry run — it composes the
+    # outbox and returns the recipients for review, but never opens an SMTP
+    # session, no matter what the node config or the caller's dryRun flag says.
+    # The .yxmd recipient lists are live D'Decor customers; this makes an
+    # accidental send impossible by default.
+    email_enabled = os.environ.get("VELOCITY_ALLOW_EMAIL", "") == "1"
+    send = (not req.dryRun) and email_enabled
     mode = (cfg.get("mode") or "single").lower()
     gby = (cfg.get("groupBy") or "").strip()
     to_field = (cfg.get("toField") or "").strip()
@@ -2255,7 +2265,7 @@ def email_report(req: EmailRequest, request: Request) -> dict[str, Any]:
     attach_tpl = (cfg.get("attachName") or "").strip()
     cap = min(max(int(cfg.get("cap", 200) or 200), 1), 1000)
     host = connectors._resolve_host((cfg.get("smtpHost") or "").strip())  # localhost -> host in Docker
-    if not host and not req.dryRun:
+    if not host and send:
         raise HTTPException(400, "Set the SMTP server (smtpHost) on the Email tool.")
     port = int(cfg.get("smtpPort") or 25)
     user = (cfg.get("smtpUser") or "").strip()
@@ -2328,8 +2338,13 @@ def email_report(req: EmailRequest, request: Request) -> dict[str, Any]:
     finally:
         c.close()
 
-    if req.dryRun:
-        return {"ok": True, "dryRun": True, "wouldSend": len(outbox),
+    if not send:
+        return {"ok": True, "dryRun": True,
+                "emailDisabled": not email_enabled,
+                "reason": ("outbound email is disabled on this server "
+                           "(set VELOCITY_ALLOW_EMAIL=1 to enable)")
+                          if not email_enabled else "dry run requested",
+                "wouldSend": len(outbox),
                 "recipients": [{"group": m["group"], "to": m["to"], "subject": m["subject"],
                                 "attachment": m["attach_name"]} for m in outbox],
                 "skipped": skipped}

@@ -86,13 +86,20 @@ function Users() {
         <button className="v-btn" onClick={reload}><Icon name="RefreshCw" size={13} /> Refresh</button>
       </div>
       {creating && (
-        <CreateUser onDone={(t) => { setCreating(false); if (t) { setTemp(t); reload(); } }} />
+        <CreateUserDialog onDone={(res) => {
+          setCreating(false);
+          if (res) { setBanner(`${res.email} created`); if (res.pw) setTemp({ email: res.email, pw: res.pw }); reload(); }
+        }} />
       )}
       {err && <div className="v-err">{err}</div>}
       {loading ? <div className="v-hint">Loading…</div> : (
-        <table className="v-admin-table">
+        <table className="v-admin-table v-users-table">
+          <colgroup>
+            <col /><col className="c-role" /><col className="c-status" />
+            <col className="c-seen" /><col className="c-act" />
+          </colgroup>
           <thead><tr>
-            <th>User</th><th>Role</th><th>Status</th><th>Last login</th><th></th>
+            <th>User</th><th>Role</th><th>Status</th><th>Last login</th><th>Actions</th>
           </tr></thead>
           <tbody>
             {(data ?? []).map((u) => (
@@ -103,7 +110,8 @@ function Users() {
                   `${u.email} ${u.disabled ? 'enabled' : 'disabled'}`)}
                 onRole={() => act(adminApi.patchUser(u.id,
                   { role: u.role === 'admin' ? 'user' : 'admin' }),
-                  `${u.email} is now ${u.role === 'admin' ? 'user' : 'admin'}`)} />
+                  `${u.email} is now ${u.role === 'admin' ? 'user' : 'admin'}`)}
+                onDelete={() => act(adminApi.deleteUser(u.id), `${u.email} deleted`)} />
             ))}
           </tbody>
         </table>
@@ -112,10 +120,11 @@ function Users() {
   );
 }
 
-function UserRow({ u, isSelf, onReset, onToggle, onRole }: {
+function UserRow({ u, isSelf, onReset, onToggle, onRole, onDelete }: {
   u: AdminUser; isSelf: boolean;
-  onReset: () => void; onToggle: () => void; onRole: () => void;
+  onReset: () => void; onToggle: () => void; onRole: () => void; onDelete: () => void;
 }) {
+  const [confirmDel, setConfirmDel] = useState(false);
   return (
     <tr className={u.disabled ? 'off' : ''}>
       <td>
@@ -135,13 +144,29 @@ function UserRow({ u, isSelf, onReset, onToggle, onRole }: {
         </button>
         {!isSelf && (
           <>
-            <button className="v-btn sm" onClick={onRole} title="Toggle admin">
+            <button className="v-btn sm" onClick={onRole}
+              title={u.role === 'admin' ? 'Demote to user' : 'Promote to admin'}>
               <Icon name="ShieldCheck" size={13} />
             </button>
             <button className={`v-btn sm ${u.disabled ? '' : 'danger'}`} onClick={onToggle}
-              title={u.disabled ? 'Enable' : 'Disable'}>
+              title={u.disabled ? 'Activate' : 'Deactivate'}>
               <Icon name={u.disabled ? 'UserCheck' : 'UserX'} size={13} />
             </button>
+            {confirmDel ? (
+              <>
+                <button className="v-btn sm danger" onClick={onDelete} title="Confirm delete">
+                  <Icon name="Check" size={13} />
+                </button>
+                <button className="v-btn sm" onClick={() => setConfirmDel(false)} title="Cancel delete">
+                  <Icon name="X" size={13} />
+                </button>
+              </>
+            ) : (
+              <button className="v-btn sm danger" onClick={() => setConfirmDel(true)}
+                title="Delete user">
+                <Icon name="Trash2" size={13} />
+              </button>
+            )}
           </>
         )}
       </td>
@@ -149,43 +174,100 @@ function UserRow({ u, isSelf, onReset, onToggle, onRole }: {
   );
 }
 
-function CreateUser({ onDone }: { onDone: (t: { email: string; pw: string } | null) => void }) {
+function CreateUserDialog({ onDone }: { onDone: (r: { email: string; pw?: string } | null) => void }) {
   const [email, setEmail] = useState('');
   const [name, setName] = useState('');
   const [role, setRole] = useState('user');
+  const [pw, setPw] = useState('');
+  const [confirm, setConfirm] = useState('');
+  const [show, setShow] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const emailOk = /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email.trim());
+  const pwOk = pw.length >= 10;
+  const match = pw.length > 0 && pw === confirm;
+  const ready = emailOk && pwOk && match;
   const submit = async () => {
+    if (!ready || busy) return;
     setBusy(true); setErr(null);
     try {
-      const r = await adminApi.createUser(email.trim(), name.trim(), role);
+      const r = await adminApi.createUser(email.trim(), name.trim(), role, pw);
       onDone({ email: r.email, pw: r.tempPassword });
     } catch (e) { setErr(String((e as Error).message)); setBusy(false); }
   };
   return (
-    <div className="v-create-user">
-      <div className="v-field">
-        <label>Work email</label>
-        <input value={email} onChange={(e) => setEmail(e.target.value)}
-          placeholder="name@ddecor.com" autoFocus />
-      </div>
-      <div className="v-field">
-        <label>Name</label>
-        <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Full name" />
-      </div>
-      <div className="v-field">
-        <label>Role</label>
-        <select value={role} onChange={(e) => setRole(e.target.value)}>
-          <option value="user">User</option>
-          <option value="admin">Administrator</option>
-        </select>
-      </div>
-      {err && <div className="v-err">{err}</div>}
-      <div className="v-admin-actions">
-        <button className="v-btn v-btn-primary" disabled={busy || !email} onClick={submit}>
-          {busy ? 'Creating…' : 'Create user'}
-        </button>
-        <button className="v-btn" onClick={() => onDone(null)}>Cancel</button>
+    <div className="v-modal-back v-nest-back" onClick={() => onDone(null)}>
+      <div className="v-modal v-newuser" onClick={(e) => e.stopPropagation()}
+        onKeyDown={(e) => { if (e.key === 'Enter') submit(); if (e.key === 'Escape') onDone(null); }}>
+        <div className="v-newuser-hero">
+          <span className="v-newuser-mark"><Icon name="UserPlus" size={20} /></span>
+          <div>
+            <h3>Create a team member</h3>
+            <p>Set their email, role and a password. They can sign in right away.</p>
+          </div>
+        </div>
+        <div className="v-newuser-body">
+          <div className="v-field">
+            <label>Work email</label>
+            <div className={`v-newuser-input${email && !emailOk ? ' bad' : ''}`}>
+              <Icon name="Mail" size={15} />
+              <input value={email} onChange={(e) => setEmail(e.target.value)}
+                placeholder="name@ddecor.com" autoFocus spellCheck={false} />
+              {email && emailOk && <Icon name="Check" size={15} className="v-newuser-ok" />}
+            </div>
+          </div>
+          <div className="v-field">
+            <label>Full name <span className="v-opt">optional</span></label>
+            <div className="v-newuser-input">
+              <Icon name="User" size={15} />
+              <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Jane Doe" />
+            </div>
+          </div>
+          <div className="v-field">
+            <label>Password</label>
+            <div className={`v-newuser-input${pw && !pwOk ? ' bad' : ''}`}>
+              <Icon name="Lock" size={15} />
+              <input type={show ? 'text' : 'password'} value={pw}
+                onChange={(e) => setPw(e.target.value)} placeholder="At least 10 characters" />
+              <button type="button" className="v-newuser-eye" tabIndex={-1}
+                onClick={() => setShow((s) => !s)}>
+                <Icon name={show ? 'EyeOff' : 'Eye'} size={15} />
+              </button>
+            </div>
+          </div>
+          <div className="v-field">
+            <label>Confirm password</label>
+            <div className={`v-newuser-input${confirm && !match ? ' bad' : ''}`}>
+              <Icon name="Lock" size={15} />
+              <input type={show ? 'text' : 'password'} value={confirm}
+                onChange={(e) => setConfirm(e.target.value)} placeholder="Re-enter password" />
+              {match && <Icon name="Check" size={15} className="v-newuser-ok" />}
+            </div>
+            {confirm && !match && <span className="v-field-warn">Passwords don't match</span>}
+          </div>
+          <div className="v-field">
+            <label>Role</label>
+            <div className="v-role-pick">
+              <button type="button" className={`v-role-opt${role === 'user' ? ' on' : ''}`}
+                onClick={() => setRole('user')}>
+                <Icon name="User" size={16} />
+                <b>User</b><span>Build &amp; run workflows on their own data</span>
+              </button>
+              <button type="button" className={`v-role-opt${role === 'admin' ? ' on' : ''}`}
+                onClick={() => setRole('admin')}>
+                <Icon name="ShieldCheck" size={16} />
+                <b>Administrator</b><span>Full access + user management &amp; audit</span>
+              </button>
+            </div>
+          </div>
+          {err && <div className="v-err">{err}</div>}
+        </div>
+        <footer className="v-modal-ft">
+          <button className="v-btn" onClick={() => onDone(null)}>Cancel</button>
+          <button className="v-btn v-btn-primary" disabled={busy || !ready} onClick={submit}>
+            {busy ? 'Creating…' : <><Icon name="UserPlus" size={14} /> Create user</>}
+          </button>
+        </footer>
       </div>
     </div>
   );
@@ -194,11 +276,19 @@ function CreateUser({ onDone }: { onDone: (t: { email: string; pw: string } | nu
 /* ------------------------------------------------------------- AUDIT ----- */
 function Audit() {
   const [event, setEvent] = useState('');
-  const [actor, setActor] = useState('');
+  const [query, setQuery] = useState('');
   const { data, err, loading, reload } = useAsync(
-    () => adminApi.listAudit({ event: event || undefined, actor: actor || undefined }),
-    [event, actor]);
+    () => adminApi.listAudit({ event: event || undefined }),
+    [event]);
   const verify = useAsync(() => adminApi.verifyAudit(), []);
+  // free-text search across EVERY column (seq, time, actor, event, detail, ip)
+  const q = query.trim().toLowerCase();
+  const rows = (data ?? []).filter((r: AuditRow) => {
+    if (!q) return true;
+    const hay = [r.seq, new Date(r.ts).toLocaleString(), r.actor_email, r.event,
+      JSON.stringify(r.detail), r.ip, r.user_agent].join(' ').toLowerCase();
+    return hay.includes(q);
+  });
   return (
     <section>
       <div className="v-admin-actions">
@@ -211,8 +301,13 @@ function Audit() {
           <option value="dataset.">Datasets</option>
           <option value="session.">Sessions</option>
         </select>
-        <input placeholder="Filter by actor email" value={actor}
-          onChange={(e) => setActor(e.target.value)} />
+        <div className="v-audit-search">
+          <Icon name="Search" size={13} />
+          <input placeholder="Search all columns — actor, event, detail, IP…"
+            value={query} onChange={(e) => setQuery(e.target.value)} />
+          {query && <button className="v-audit-search-clear" onClick={() => setQuery('')}>
+            <Icon name="X" size={12} /></button>}
+        </div>
         <button className="v-btn" onClick={reload}><Icon name="RefreshCw" size={13} /> Refresh</button>
         <span className={`v-chain ${verify.data?.ok ? 'ok' : verify.data ? 'bad' : ''}`}>
           <Icon name={verify.data?.ok ? 'ShieldCheck' : 'ShieldAlert'} size={13} />
@@ -223,10 +318,17 @@ function Audit() {
       </div>
       {err && <div className="v-err">{err}</div>}
       {loading ? <div className="v-hint">Loading…</div> : (
+        <>
+        {q && <div className="v-admin-sub" style={{ marginBottom: 8 }}>
+          {rows.length} of {(data ?? []).length} entries match “{query}”</div>}
         <table className="v-admin-table v-audit">
+          <colgroup>
+            <col className="c-seq" /><col className="c-when" /><col className="c-actor" />
+            <col className="c-event" /><col /><col className="c-ip" />
+          </colgroup>
           <thead><tr><th>#</th><th>When</th><th>Actor</th><th>Event</th><th>Detail</th><th>IP</th></tr></thead>
           <tbody>
-            {(data ?? []).map((r: AuditRow) => (
+            {rows.map((r: AuditRow) => (
               <tr key={r.seq}>
                 <td className="v-admin-sub">{r.seq}</td>
                 <td className="v-admin-sub">{new Date(r.ts).toLocaleString()}</td>
@@ -238,6 +340,7 @@ function Audit() {
             ))}
           </tbody>
         </table>
+        </>
       )}
     </section>
   );

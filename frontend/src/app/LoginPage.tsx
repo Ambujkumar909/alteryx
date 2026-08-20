@@ -91,7 +91,7 @@ export function LoginPage() {
         <div className="v-login-brandfoot">
           <span className="v-login-tag">Live beautiful</span>
           <span className="v-login-sec">
-            <Icon name="ShieldCheck" size={13} /> SSO · 2FA · encrypted in transit &amp; at rest
+            <Icon name="ShieldCheck" size={13} /> SSO · role-based access · encrypted in transit &amp; at rest
           </span>
         </div>
       </section>

@@ -612,6 +612,7 @@ class NewUser(BaseModel):
     email: str
     name: str = ""
     role: str = "user"
+    password: str = ""      # admin sets it directly; user signs in immediately
 
 
 class PatchUser(BaseModel):
@@ -641,18 +642,31 @@ def create_user(body: NewUser, request: Request) -> dict:
     if (any(ord(ch) < 32 for ch in email) or len(email) > 320
             or not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email)):
         raise HTTPException(400, "Not a valid email address")
-    temp = secrets.token_urlsafe(9)
+    # If the admin supplies a password, use it and the user can sign in right
+    # away (must_change stays false). Otherwise fall back to a one-time password
+    # the admin relays (used by API clients / the test harness).
+    temp = ""
+    if body.password:
+        if len(body.password) < MIN_PW_LEN:
+            raise HTTPException(400, f"Password must be at least {MIN_PW_LEN} characters")
+        pw_hash, must_change = _ph.hash(body.password), False
+    else:
+        temp = secrets.token_urlsafe(9)
+        pw_hash, must_change = _ph.hash(temp), True
     try:
         with db(user) as cur:
             cur.execute(
                 "INSERT INTO users(email, name, role, pw_hash, must_change) "
-                "VALUES (%s,%s,%s,%s,true) RETURNING id",
-                (email, body.name[:120], body.role, _ph.hash(temp)))
+                "VALUES (%s,%s,%s,%s,%s) RETURNING id",
+                (email, body.name[:120], body.role, pw_hash, must_change))
             uid = str(cur.fetchone()["id"])
     except psycopg2.errors.UniqueViolation:
         raise HTTPException(409, "A user with that email already exists") from None
     audit("user.created", user, {"email": email, "role": body.role}, request)
-    return {"id": uid, "email": email, "tempPassword": temp}
+    out = {"id": uid, "email": email}
+    if temp:
+        out["tempPassword"] = temp
+    return out
 
 
 @router.patch("/users/{uid}")
@@ -699,6 +713,46 @@ def reset_password(uid: str, request: Request) -> dict:
         cur.execute("UPDATE sessions SET revoked=true WHERE user_id=%s", (uid,))
     audit("user.password_reset", user, {"target": row["email"]}, request)
     return {"tempPassword": temp}
+
+
+class SetPw(BaseModel):
+    password: str
+
+
+@router.post("/users/{uid}/set-password")
+def admin_set_password(uid: str, body: SetPw, request: Request) -> dict:
+    """Admin sets a specific password for a user (still forced to change it)."""
+    user = current_user(request)
+    require_admin(user)
+    if len(body.password) < MIN_PW_LEN:
+        raise HTTPException(400, f"Password must be at least {MIN_PW_LEN} characters")
+    with db(user) as cur:
+        cur.execute("UPDATE users SET pw_hash=%s, must_change=true, "
+                    "failed_attempts=0, locked_until=NULL WHERE id=%s RETURNING email",
+                    (_ph.hash(body.password), uid))
+        row = cur.fetchone()
+        if row is None:
+            raise HTTPException(404, "No such user")
+        cur.execute("UPDATE sessions SET revoked=true WHERE user_id=%s", (uid,))
+    audit("user.password_set", user, {"target": row["email"]}, request)
+    return {"ok": True}
+
+
+@router.delete("/users/{uid}")
+def delete_user(uid: str, request: Request) -> dict:
+    """Permanently remove a user. Sessions and dataset-ownership rows cascade
+    (FK ON DELETE CASCADE). An admin cannot delete their own account."""
+    user = current_user(request)
+    require_admin(user)
+    if str(user["id"]) == uid:
+        raise HTTPException(400, "You cannot delete your own account")
+    with db(user) as cur:
+        cur.execute("DELETE FROM users WHERE id=%s RETURNING email", (uid,))
+        row = cur.fetchone()
+        if row is None:
+            raise HTTPException(404, "No such user")
+    audit("user.deleted", user, {"target": row["email"]}, request)
+    return {"ok": True}
 
 
 # --------------------------------------------------------- admin: sessions --

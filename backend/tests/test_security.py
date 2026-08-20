@@ -766,4 +766,65 @@ st, _, _ = req('POST', '/api/auth/users', token=T,
                body={'email': f'valid_{uuid.uuid4().hex[:6]}@ddecor.com', 'role': 'user'})
 S.check(G, 'a valid create still works after rejects', st, 200)
 
+# ============================================ DELETE + SET PASSWORD ========
+G = 'Delete & set-password'
+de, dt, duid, _ = mkuser()
+# a plain user cannot delete anyone
+st, _, _ = req('DELETE', f'/api/auth/users/{duid}', token=dt)
+S.check(G, 'plain user cannot delete users', st, 403)
+# admin cannot delete self
+me_id = req('GET', '/api/auth/me', token=T)[1]['user']['id']
+st, _, _ = req('DELETE', f'/api/auth/users/{me_id}', token=T)
+S.check(G, 'admin cannot delete own account', st, 400)
+# admin sets a specific password (forces change) — old creds die
+st, _, _ = req('POST', f'/api/auth/users/{duid}/set-password', token=T,
+               body={'password': 'AdminSetPw123'})
+S.check(G, 'admin can set a specific password', st, 200)
+st, _, _ = req('DELETE', f'/api/auth/users/{duid}', token=dt)  # dt session revoked by set-password
+S.check(G, 'set-password revoked the target session', st, 401)
+_, sp, _ = login(de, 'AdminSetPw123')
+S.check(G, 'admin-set password works + forces change', sp['user']['mustChange'], True)
+# too-short set-password rejected
+st, _, _ = req('POST', f'/api/auth/users/{duid}/set-password', token=T,
+               body={'password': 'short'})
+S.check(G, 'too-short admin set-password rejected', st, 400)
+# admin deletes the user; they vanish from the listing and cannot log in
+st, _, _ = req('DELETE', f'/api/auth/users/{duid}', token=T)
+S.check(G, 'admin deletes a user', st, 200)
+_, ulist, _ = req('GET', '/api/auth/users', token=T)
+S.check(G, 'deleted user is gone from the listing',
+        any(u['id'] == duid for u in ulist), False)
+st, _, _ = login(de, 'AdminSetPw123')
+S.check(G, 'deleted user cannot log in', st, 401)
+# deleting an unknown user is 404
+st, _, _ = req('DELETE', f'/api/auth/users/{uuid.uuid4()}', token=T)
+S.check(G, 'deleting a non-existent user is 404', st, 404)
+# the delete was audited
+_, dlog, _ = req('GET', '/api/auth/audit?event=user.deleted&limit=20', token=T)
+S.check(G, 'user deletion is audited', any(r['event'] == 'user.deleted' for r in dlog), True)
+
+# ============================================ CREATE WITH PASSWORD =========
+# The admin sets the password directly (email + password + confirm in the UI);
+# the user signs in immediately, no one-time password, no forced change.
+G = 'Create with password'
+pe2 = f'setpw_{UNIQ}@ddecor.com'
+st, cb, _ = req('POST', '/api/auth/users', token=T,
+                body={'email': pe2, 'name': 'Direct', 'role': 'user',
+                      'password': 'DirectPass123'})
+S.check(G, 'create-with-password succeeds', st, 200)
+S.check(G, 'no one-time password is issued', 'tempPassword' in cb, False)
+st, lb, _ = login(pe2, 'DirectPass123')
+S.check(G, 'the user can sign in immediately', st, 200)
+S.check(G, 'and is NOT forced to change the password', lb['user']['mustChange'], False)
+st, _, _ = req('GET', '/api/datasets', token=lb['accessToken'])
+S.check(G, 'the user reaches the app with no gate', st, 200)
+st, _, _ = req('POST', '/api/auth/users', token=T,
+               body={'email': f'shortpw_{UNIQ}@ddecor.com', 'role': 'user', 'password': 'short'})
+S.check(G, 'a too-short password is rejected', st, 400)
+# an admin role can be created with a password too
+st, ca, _ = req('POST', '/api/auth/users', token=T,
+                body={'email': f'adminpw_{UNIQ}@ddecor.com', 'role': 'admin',
+                      'password': 'AdminPass1234'})
+S.check(G, 'admin-with-password create works', st, 200)
+
 sys.exit(1 if S.summary() else 0)

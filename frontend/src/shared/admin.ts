@@ -66,13 +66,17 @@ async function j<T>(method: string, path: string, body?: unknown): Promise<T> {
 
 export const adminApi = {
   listUsers: () => j<AdminUser[]>('GET', '/api/auth/users'),
-  createUser: (email: string, name: string, role: string) =>
-    j<{ id: string; email: string; tempPassword: string }>(
-      'POST', '/api/auth/users', { email, name, role }),
+  createUser: (email: string, name: string, role: string, password: string) =>
+    j<{ id: string; email: string; tempPassword?: string }>(
+      'POST', '/api/auth/users', { email, name, role, password }),
   patchUser: (id: string, patch: Partial<Pick<AdminUser, 'name' | 'role' | 'disabled'>>) =>
     j<{ ok: boolean }>('PATCH', `/api/auth/users/${id}`, patch),
   resetPassword: (id: string) =>
     j<{ tempPassword: string }>('POST', `/api/auth/users/${id}/reset-password`, {}),
+  setPassword: (id: string, password: string) =>
+    j<{ ok: boolean }>('POST', `/api/auth/users/${id}/set-password`, { password }),
+  deleteUser: (id: string) =>
+    j<{ ok: boolean }>('DELETE', `/api/auth/users/${id}`),
   listAudit: (params: { event?: string; actor?: string; before?: number } = {}) => {
     const q = new URLSearchParams();
     if (params.event) q.set('event', params.event);

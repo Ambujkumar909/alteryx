@@ -431,13 +431,32 @@
 
 /* ------------------------------ admin panels ---------------------------- */
 .v-modal.v-admin { width: min(940px, 96vw); max-height: min(86vh, 820px); }
+.v-modal.v-admin .v-modal-body { overflow-x: hidden; }
+.v-modal.v-admin section { max-width: 100%; }
 .v-admin-actions { display: flex; gap: var(--sp-2); align-items: center;
   margin-bottom: var(--sp-3); flex-wrap: wrap; }
 .v-admin-actions select, .v-admin-actions input {
   background: var(--v-bg-inset); border: 1px solid var(--v-line);
   border-radius: var(--r-sm); padding: 6px 10px; font-size: var(--fs-12);
   color: var(--v-text); }
-.v-admin-table { width: 100%; border-collapse: collapse; font-size: var(--fs-12); }
+/* Fixed layout so the table always fits the panel — columns share the width and
+   long values truncate instead of pushing the table wider than the modal. */
+.v-admin-table { width: 100%; border-collapse: collapse; font-size: var(--fs-12);
+  table-layout: fixed; }
+.v-admin-table th, .v-admin-table td { overflow: hidden; text-overflow: ellipsis; }
+.v-admin-name, .v-admin-sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* users table columns: User | Role | Status | Last login | actions */
+.v-users-table col.c-role { width: 84px; }
+.v-users-table col.c-status { width: 120px; }
+.v-users-table col.c-seen { width: 140px; }
+.v-users-table col.c-act { width: 168px; }
+.v-admin-row-actions { overflow: visible; }
+/* audit table columns: # | When | Actor | Event | Detail | IP */
+.v-audit col.c-seq { width: 54px; }
+.v-audit col.c-when { width: 150px; }
+.v-audit col.c-actor { width: 170px; }
+.v-audit col.c-event { width: 140px; }
+.v-audit col.c-ip { width: 110px; }
 .v-admin-table th { text-align: left; font-weight: 600; color: var(--v-text-dim);
   font-size: var(--fs-10); text-transform: uppercase; letter-spacing: .05em;
   padding: 6px 10px; border-bottom: 1px solid var(--v-line); }
@@ -446,7 +465,7 @@
 .v-admin-table tr.off { opacity: .5; }
 .v-admin-name { font-weight: 500; color: var(--v-text); }
 .v-admin-name em { color: var(--v-text-faint); font-style: normal; font-size: var(--fs-10); }
-.v-admin-sub { color: var(--v-text-faint); font-size: var(--fs-11); }
+.v-admin-sub { color: var(--v-text-dim); font-size: var(--fs-11); }
 .v-admin-row-actions { display: flex; gap: 4px; justify-content: flex-end; }
 .v-btn.sm { padding: 4px 7px; }
 .v-tag { font-size: var(--fs-10); padding: 2px 7px; border-radius: var(--r-pill);
@@ -457,6 +476,16 @@
 .v-audit .v-detail { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .v-event { font-size: var(--fs-10); background: var(--v-bg-inset); padding: 1px 6px;
   border-radius: 4px; color: var(--v-text-dim); }
+.v-audit-search { display: inline-flex; align-items: center; gap: 6px; flex: 1; min-width: 220px;
+  max-width: 380px; padding: 0 10px; background: var(--v-bg-inset);
+  border: 1px solid var(--v-line); border-radius: var(--r-sm); }
+.v-audit-search:focus-within { border-color: var(--v-accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--v-accent) 16%, transparent); }
+.v-audit-search > svg { color: var(--v-text-dim); flex-shrink: 0; }
+.v-audit-search input { flex: 1; border: 0; background: transparent; padding: 6px 0;
+  font-size: var(--fs-12); color: var(--v-text); outline: none; }
+.v-audit-search-clear { display: inline-flex; color: var(--v-text-dim); padding: 2px; }
+.v-audit-search-clear:hover { color: var(--v-text); }
 .v-chain { display: inline-flex; align-items: center; gap: 4px; font-size: var(--fs-11);
   color: var(--v-text-faint); margin-left: auto; }
 .v-chain.ok { color: var(--v-ok); }
@@ -467,8 +496,47 @@
   font-size: var(--fs-12); }
 .v-temp-pw code { background: var(--v-bg-base); border: 1px solid var(--v-line);
   padding: 3px 8px; border-radius: 4px; font-weight: 600; color: var(--v-accent); }
-.v-hint-inline { color: var(--v-text-faint); font-size: var(--fs-11); }
-.v-create-user, .v-changepw { display: flex; flex-direction: column; gap: var(--sp-2);
+.v-hint-inline { color: var(--v-text-dim); font-size: var(--fs-11); }
+/* premium New User dialog (nested over the admin panel) */
+.v-nest-back { z-index: 1001; background: rgba(10,8,16,.5); backdrop-filter: blur(4px); }
+.v-modal.v-newuser { width: min(460px, 94vw); overflow: hidden; padding: 0; }
+.v-newuser-hero { display: flex; gap: var(--sp-3); align-items: flex-start; padding: var(--sp-4);
+  background: linear-gradient(135deg, color-mix(in srgb, var(--v-accent) 16%, transparent), transparent 70%);
+  border-bottom: 1px solid var(--v-line); }
+.v-newuser-mark { display: inline-flex; align-items: center; justify-content: center;
+  width: 40px; height: 40px; border-radius: 11px; flex-shrink: 0; color: #fff;
+  background: linear-gradient(135deg, var(--v-accent), #c94bd6);
+  box-shadow: 0 6px 18px color-mix(in srgb, var(--v-accent) 40%, transparent); }
+.v-newuser-hero h3 { font-size: var(--fs-15); font-weight: 650; }
+.v-newuser-hero p { font-size: var(--fs-12); color: var(--v-text-dim); margin-top: 3px; line-height: 1.45; }
+.v-newuser-body { padding: var(--sp-4); display: flex; flex-direction: column; gap: var(--sp-3); }
+.v-newuser-input { display: flex; align-items: center; gap: 8px; padding: 0 11px;
+  background: var(--v-bg-base); border: 1px solid var(--v-line); border-radius: var(--r-md);
+  transition: border-color .12s, box-shadow .12s; }
+.v-newuser-input:focus-within { border-color: var(--v-accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--v-accent) 18%, transparent); }
+.v-newuser-input.bad { border-color: var(--v-err); }
+.v-newuser-input > svg { color: var(--v-text-faint); flex-shrink: 0; }
+.v-newuser-input input { flex: 1; border: 0; background: transparent; padding: 10px 0;
+  font-size: var(--fs-13); color: var(--v-text); outline: none; }
+.v-newuser-ok { color: var(--v-ok) !important; }
+.v-newuser-eye { display: inline-flex; color: var(--v-text-faint); padding: 2px; }
+.v-newuser-eye:hover { color: var(--v-text); }
+.v-field-warn { font-size: var(--fs-10); color: var(--v-err); }
+.v-opt { font-size: var(--fs-10); color: var(--v-text-faint); font-weight: 400; text-transform: none; }
+.v-role-pick { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.v-role-opt { display: flex; flex-direction: column; gap: 3px; align-items: flex-start;
+  padding: 11px 12px; border: 1px solid var(--v-line); border-radius: var(--r-md);
+  background: var(--v-bg-base); text-align: left; cursor: pointer; transition: all .12s; }
+.v-role-opt:hover { border-color: var(--v-line-strong); }
+.v-role-opt.on { border-color: var(--v-accent); background: color-mix(in srgb, var(--v-accent) 8%, transparent); }
+.v-role-opt svg { color: var(--v-text-dim); }
+.v-role-opt.on svg { color: var(--v-accent); }
+.v-role-opt b { font-size: var(--fs-12); color: var(--v-text); }
+.v-role-opt span { font-size: var(--fs-10); color: var(--v-text-dim); line-height: 1.35; }
+.v-newuser .v-modal-ft { padding: var(--sp-3) var(--sp-4); border-top: 1px solid var(--v-line); }
+
+.v-changepw { display: flex; flex-direction: column; gap: var(--sp-2);
   background: var(--v-bg-inset); border: 1px solid var(--v-line);
   border-radius: var(--r-sm); padding: var(--sp-3); margin-bottom: var(--sp-3); max-width: 420px; }
 .v-field { display: flex; flex-direction: column; gap: 4px; }

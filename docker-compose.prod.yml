@@ -1,0 +1,37 @@
+# Velocity — production. TLS-terminating nginx serving the built SPA and
+# proxying /api to the engine; the engine itself is NOT published on the host.
+#
+#   cp .env.prod.example .env        # then edit SERVER_NAME + cert file names
+#   docker compose -f docker-compose.prod.yml up -d --build
+#
+# The wildcard certificate directory (CERT_DIR, default /data/proxy) is
+# mounted read-only into the web container at /certs.
+
+services:
+  api:
+    build: ./backend
+    volumes:
+      - velocity_data:/data
+    environment:
+      - VELOCITY_DATA=/data
+      - VELOCITY_IN_DOCKER=1
+    restart: unless-stopped
+    # no ports: — only the web proxy can reach it on the compose network
+
+  web:
+    build: ./frontend
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - SERVER_NAME=${SERVER_NAME:?set SERVER_NAME in .env (e.g. velocity.ddecor.com)}
+      - SSL_CERT=/certs/${SSL_CERT_FILE:?set SSL_CERT_FILE in .env (file name inside CERT_DIR)}
+      - SSL_KEY=/certs/${SSL_KEY_FILE:?set SSL_KEY_FILE in .env (file name inside CERT_DIR)}
+    volumes:
+      - ${CERT_DIR:-/data/proxy}:/certs:ro
+    depends_on:
+      - api
+    restart: unless-stopped
+
+volumes:
+  velocity_data:

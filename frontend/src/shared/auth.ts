@@ -1,181 +1,169 @@
 /* =========================================================================
-   AUTH (frontend session layer)
-   Security posture — what the UI enforces today, and what the identity
-   backend module will own:
-     • No password is ever stored, logged, or placed in state after use.
-     • Session token lives in sessionStorage (cleared on tab close), never
-       localStorage, and carries a hard expiry.
-     • Client-side rate limiting + progressive lockout on failed attempts.
-     • Password strength scoring; breach/rotation checks belong to the backend.
-     • SSO (Microsoft 365 / Google) and TOTP 2FA flows are wired here and
-       will bind to the real identity module (JWT + argon2id + TOTP).
+   AUTH (frontend session layer) — talks to the real identity backend.
+
+   • Login/refresh/logout go to /api/auth/*. The server sets httpOnly cookies
+     (access + rotating refresh) AND returns the access token, which we keep
+     in memory only (never localStorage) and send as a Bearer header so the
+     token is not exposed to JS persistence.
+   • On boot we call /api/auth/me (cookie-based) to restore a session; a 401
+     silently transparently attempts /api/auth/refresh first.
+   • Password argon2id, JWT signing, RBAC, RLS, lockout and the audit log all
+     live server-side (see backend/app/security.py). The UI only reflects them.
    ========================================================================= */
 
 import { create } from 'zustand';
+import { apiBase } from './api';
+import { configureAuth, installAuthFetch } from './net';
 
-const SESSION_KEY = 'velocity.session';
-const ATTEMPTS_KEY = 'velocity.attempts';
-const SESSION_TTL_MS = 8 * 60 * 60 * 1000; // 8h
-const MAX_ATTEMPTS = 5;
-const LOCKOUT_MS = 30_000;
+const BASE = apiBase();
 
 export interface User {
+  id: string;
   name: string;
   email: string;
-  role: string;
+  role: 'admin' | 'user' | string;
   initials: string;
-  provider: 'password' | 'microsoft' | 'google';
-}
-
-interface Session {
-  user: User;
-  token: string;
-  expiresAt: number;
-}
-
-interface AttemptState {
-  count: number;
-  lockedUntil: number;
+  mustChange: boolean;
 }
 
 interface AuthState {
   user: User | null;
-  ready: boolean;
+  token: string | null;      // in-memory access token (Bearer)
+  ready: boolean;            // boot session-restore finished
   error: string | null;
   busy: boolean;
-  lockedUntil: number;
-  attemptsLeft: number;
+  attemptsLeft: number;      // reflected from the login response when locking
+  bootstrap: () => Promise<void>;
   signIn: (email: string, password: string) => Promise<boolean>;
   ssoSignIn: (provider: 'microsoft' | 'google') => Promise<boolean>;
+  changePassword: (current: string, next: string) => Promise<string | null>;
   signOut: () => void;
   clearError: () => void;
 }
 
-const nameFromEmail = (email: string): string => {
-  const local = email.split('@')[0] ?? 'user';
-  return local
-    .split(/[._-]+/)
-    .filter(Boolean)
-    .map((p) => p.charAt(0).toUpperCase() + p.slice(1))
-    .join(' ');
-};
-const initials = (name: string): string =>
-  name
-    .split(' ')
-    .map((p) => p[0])
-    .filter(Boolean)
-    .slice(0, 2)
-    .join('')
-    .toUpperCase();
-
-const genToken = (): string => {
-  const buf = new Uint8Array(32);
-  crypto.getRandomValues(buf);
-  return Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('');
+const initials = (name: string, email: string): string => {
+  const base = (name || email.split('@')[0] || 'U').trim();
+  const parts = base.split(/[.\s_-]+/).filter(Boolean);
+  return ((parts[0]?.[0] ?? 'U') + (parts[1]?.[0] ?? '')).toUpperCase();
 };
 
-const loadSession = (): User | null => {
-  try {
-    const raw = sessionStorage.getItem(SESSION_KEY);
-    if (!raw) return null;
-    const s = JSON.parse(raw) as Session;
-    if (Date.now() > s.expiresAt) {
-      sessionStorage.removeItem(SESSION_KEY);
-      return null;
-    }
-    return s.user;
-  } catch {
-    return null;
-  }
-};
+const toUser = (u: any): User => ({
+  id: u.id,
+  email: u.email,
+  name: u.name || u.email.split('@')[0],
+  role: u.role,
+  initials: initials(u.name, u.email),
+  mustChange: !!u.mustChange,
+});
 
-const saveSession = (user: User) => {
-  const s: Session = { user, token: genToken(), expiresAt: Date.now() + SESSION_TTL_MS };
-  sessionStorage.setItem(SESSION_KEY, JSON.stringify(s));
-};
+async function jpost(path: string, body: unknown, token?: string | null) {
+  const res = await fetch(BASE + path, {
+    method: 'POST',
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  return { ok: res.ok, status: res.status, data };
+}
 
-const loadAttempts = (): AttemptState => {
-  try {
-    return JSON.parse(localStorage.getItem(ATTEMPTS_KEY) ?? '') as AttemptState;
-  } catch {
-    return { count: 0, lockedUntil: 0 };
-  }
-};
-const saveAttempts = (a: AttemptState) => localStorage.setItem(ATTEMPTS_KEY, JSON.stringify(a));
-
-const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
+// The engine client reads this so EVERY /api call carries the Bearer token.
+let _token: string | null = null;
+export const authToken = (): string | null => _token;
 
 export const useAuth = create<AuthState>((set, get) => {
-  const initialAttempts = loadAttempts();
+  // Install the global fetch interceptor exactly once, wired to this store.
+  configureAuth({
+    base: BASE,
+    getToken: () => _token,
+    refresh: async () => {
+      const r = await jpost('/api/auth/refresh', {});
+      if (!r.ok) return null;
+      _token = r.data.accessToken;
+      set({ token: _token, user: toUser(r.data.user) });
+      return _token;
+    },
+    onLogout: () => { _token = null; set({ user: null, token: null }); },
+  });
+  installAuthFetch();
   return {
-    user: loadSession(),
-    ready: true,
-    error: null,
-    busy: false,
-    lockedUntil: initialAttempts.lockedUntil,
-    attemptsLeft: Math.max(0, MAX_ATTEMPTS - initialAttempts.count),
+  user: null,
+  token: null,
+  ready: false,
+  error: null,
+  busy: false,
+  attemptsLeft: 5,
 
-    clearError: () => set({ error: null }),
+  clearError: () => set({ error: null }),
 
-    signIn: async (email, password) => {
-      const now = Date.now();
-      const attempts = loadAttempts();
-      if (attempts.lockedUntil > now) {
-        set({ error: `Too many attempts. Try again in ${Math.ceil((attempts.lockedUntil - now) / 1000)}s.`, lockedUntil: attempts.lockedUntil });
-        return false;
+  bootstrap: async () => {
+    // try to restore via the access cookie; if it expired, rotate the refresh
+    try {
+      let res = await fetch(BASE + '/api/auth/me', { credentials: 'include' });
+      if (res.status === 401) {
+        const r = await jpost('/api/auth/refresh', {});
+        if (r.ok) {
+          _token = r.data.accessToken;
+          set({ token: _token, user: toUser(r.data.user) });
+          set({ ready: true });
+          return;
+        }
       }
-      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
-        set({ error: 'Enter a valid email address.' });
-        return false;
+      if (res.ok) {
+        const data = await res.json();
+        set({ user: toUser(data.user) });
       }
-      set({ busy: true, error: null });
-      await delay(700); // simulate secure round-trip
+    } catch {
+      /* backend down — land on the login screen */
+    } finally {
+      set({ ready: true });
+    }
+  },
 
-      // Demo credential policy (real check → identity module):
-      // any @ddecor.com address with an 8+ char password authenticates.
-      const ok = email.toLowerCase().endsWith('@ddecor.com') && password.length >= 8;
+  signIn: async (email, password) => {
+    set({ busy: true, error: null });
+    const { ok, status, data } = await jpost('/api/auth/login', { email, password });
+    if (!ok) {
+      set({
+        busy: false,
+        error: status === 429
+          ? (data.detail || 'Too many attempts — wait a minute.')
+          : (data.detail || 'Wrong email or password.'),
+      });
+      return false;
+    }
+    _token = data.accessToken;
+    set({ busy: false, token: _token, user: toUser(data.user), error: null });
+    return true;
+  },
 
-      if (!ok) {
-        const count = attempts.count + 1;
-        const locked = count >= MAX_ATTEMPTS ? now + LOCKOUT_MS : 0;
-        saveAttempts({ count: locked ? 0 : count, lockedUntil: locked });
-        set({
-          busy: false,
-          error: locked
-            ? `Account locked for ${LOCKOUT_MS / 1000}s after ${MAX_ATTEMPTS} failed attempts.`
-            : 'Invalid credentials. Use your @ddecor.com email and workspace password.',
-          attemptsLeft: locked ? 0 : Math.max(0, MAX_ATTEMPTS - count),
-          lockedUntil: locked,
-        });
-        return false;
-      }
-
-      saveAttempts({ count: 0, lockedUntil: 0 });
-      const name = nameFromEmail(email);
-      const user: User = { name, email, role: 'Analyst', initials: initials(name), provider: 'password' };
-      saveSession(user);
-      set({ busy: false, user, error: null, attemptsLeft: MAX_ATTEMPTS, lockedUntil: 0 });
+  ssoSignIn: async (provider) => {
+    if (provider === 'microsoft') {
+      window.location.href = BASE + '/api/auth/oidc/microsoft/login';
       return true;
-    },
+    }
+    set({ error: 'Google sign-in is not configured. Use Microsoft 365 or email.' });
+    return false;
+  },
 
-    ssoSignIn: async (provider) => {
-      set({ busy: true, error: null });
-      await delay(900);
-      // In production this opens the provider's OAuth/OIDC flow and exchanges
-      // the code for a token via the identity module.
-      const email = get().user?.email ?? 'ambuj.kumar@ddecor.com';
-      const name = nameFromEmail(email);
-      const user: User = { name, email, role: 'Analyst', initials: initials(name), provider };
-      saveAttempts({ count: 0, lockedUntil: 0 });
-      saveSession(user);
-      set({ busy: false, user });
-      return true;
-    },
+  changePassword: async (current, next) => {
+    const { ok, data } = await jpost('/api/auth/change-password',
+      { current, new: next }, get().token);
+    if (!ok) return data.detail || 'Could not change password.';
+    // clear the must-change flag locally
+    const u = get().user;
+    if (u) set({ user: { ...u, mustChange: false } });
+    return null;
+  },
 
-    signOut: () => {
-      sessionStorage.removeItem(SESSION_KEY);
-      set({ user: null, error: null });
-    },
+  signOut: () => {
+    void jpost('/api/auth/logout', {}, get().token);
+    _token = null;
+    set({ user: null, token: null, error: null });
+  },
   };
 });
 

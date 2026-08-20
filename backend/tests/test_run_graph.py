@@ -15,7 +15,7 @@ import sys
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from harness import Suite, WF as Wf, upload_csv, _post_json          # noqa: E402
+from harness import auth_headers, Suite, WF as Wf, upload_csv, _post_json          # noqa: E402
 
 S = Suite('/api/run/graph — whole-workflow engine run')
 T = 'Run graph'
@@ -26,7 +26,7 @@ DS = upload_csv('graph_run.csv', 'a,b\n1,x\n2,y\n3,x\n4,z\n5,x\n')
 def run_graph(wf, target=None):
     body = json.dumps({'workflow': wf, 'target': target}).encode()
     req = urllib.request.Request('http://localhost:8000/api/run/graph', data=body,
-                                 headers={'Content-Type': 'application/json'})
+                                 headers={'Content-Type': 'application/json', **auth_headers()})
     events = []
     with urllib.request.urlopen(req) as r:
         for line in r:

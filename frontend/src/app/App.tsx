@@ -6,6 +6,8 @@ import { CanvasView } from '../modules/canvas/CanvasView';
 import { ConfigPanel } from '../modules/config/ConfigPanel';
 import { BottomDock } from '../modules/preview/BottomDock';
 import { CommandPalette } from './CommandPalette';
+import { AdminPanel } from './AdminPanel';
+import { MustChangeGate } from './MustChangeGate';
 import { ErrorBoundary } from '../shared/ui/ErrorBoundary';
 import { useStore } from '../shared/store';
 
@@ -58,6 +60,8 @@ export function App() {
           )}
         </div>
         <CommandPalette />
+        <AdminPanel />
+        <MustChangeGate />
       </div>
     </ReactFlowProvider>
   );

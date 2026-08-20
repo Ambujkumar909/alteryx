@@ -28,7 +28,7 @@ import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
-from harness import Suite, _post_json, API      # noqa: E402
+from harness import auth_headers, Suite, _post_json, API      # noqa: E402
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
 XLSX = os.path.join(REPO, 'Anupam Sir', 'All Cats Excel',
@@ -63,7 +63,7 @@ def upload_xlsx(path: str) -> dict:
         body.write(fh.read())
     body.write(f'\r\n--{b}--\r\n'.encode())
     req = urllib.request.Request(API + '/api/datasets', data=body.getvalue(),
-                                 headers={'Content-Type': f'multipart/form-data; boundary={b}'})
+                                 headers={'Content-Type': f'multipart/form-data; boundary={b}', **auth_headers()})
     with urllib.request.urlopen(req, timeout=600) as r:
         return json.loads(r.read())
 
@@ -85,7 +85,7 @@ def import_yxmd(path: str) -> dict:
         body.write(fh.read())
     body.write(f'\r\n--{b}--\r\n'.encode())
     req = urllib.request.Request(API + '/api/import/yxmd', data=body.getvalue(),
-                                 headers={'Content-Type': f'multipart/form-data; boundary={b}'})
+                                 headers={'Content-Type': f'multipart/form-data; boundary={b}', **auth_headers()})
     with urllib.request.urlopen(req, timeout=300) as r:
         return json.loads(r.read())
 

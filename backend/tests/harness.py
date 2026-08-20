@@ -11,12 +11,48 @@ import io, json, sys, urllib.request, urllib.error, uuid, os
 
 API = os.environ.get('VELOCITY_API', 'http://localhost:8000')
 
+# ----------------------------------------------------------------- auth ----
+# The engine requires a signed-in user on every /api endpoint. The suites run
+# as the seeded administrator; login happens once per process.
+TEST_EMAIL = os.environ.get('VELOCITY_TEST_EMAIL', 'admin@ddecor.com')
+TEST_PASSWORD = os.environ.get('VELOCITY_TEST_PASSWORD', 'change-Me!')
+_token: 'str | None' = None
+
+
+def _raw_post(path, payload, headers=None):
+    data = json.dumps(payload).encode()
+    req = urllib.request.Request(API + path, data=data,
+                                 headers={'Content-Type': 'application/json',
+                                          **(headers or {})})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        return json.loads(r.read())
+
+
+def auth_token() -> str:
+    """Bearer token for the test admin; clears a first-login must-change flag."""
+    global _token
+    if _token is None:
+        res = _raw_post('/api/auth/login',
+                        {'email': TEST_EMAIL, 'password': TEST_PASSWORD})
+        _token = res['accessToken']
+        if res['user'].get('mustChange'):
+            _raw_post('/api/auth/change-password',
+                      {'current': TEST_PASSWORD, 'new': TEST_PASSWORD},
+                      {'Authorization': f'Bearer {_token}'})
+    return _token
+
+
+def auth_headers() -> dict:
+    return {'Authorization': f'Bearer {auth_token()}'}
+
+
 # ----------------------------------------------------------------- HTTP ----
 
 def _post_json(path, payload):
     data = json.dumps(payload).encode()
     req = urllib.request.Request(API + path, data=data,
-                                 headers={'Content-Type': 'application/json'})
+                                 headers={'Content-Type': 'application/json',
+                                          **auth_headers()})
     try:
         with urllib.request.urlopen(req, timeout=120) as r:
             return json.loads(r.read())
@@ -34,7 +70,8 @@ def upload_csv(name: str, text: str) -> str:
     body.write(text.encode('utf-8'))
     body.write(f'\r\n--{boundary}--\r\n'.encode())
     req = urllib.request.Request(API + '/api/datasets', data=body.getvalue(),
-                                 headers={'Content-Type': f'multipart/form-data; boundary={boundary}'})
+                                 headers={'Content-Type': f'multipart/form-data; boundary={boundary}',
+                                          **auth_headers()})
     try:
         with urllib.request.urlopen(req, timeout=120) as r:
             return json.loads(r.read())['id']
@@ -51,7 +88,8 @@ def upload_bytes(name: str, blob: bytes, ctype='application/octet-stream') -> st
     body.write(blob)
     body.write(f'\r\n--{boundary}--\r\n'.encode())
     req = urllib.request.Request(API + '/api/datasets', data=body.getvalue(),
-                                 headers={'Content-Type': f'multipart/form-data; boundary={boundary}'})
+                                 headers={'Content-Type': f'multipart/form-data; boundary={boundary}',
+                                          **auth_headers()})
     with urllib.request.urlopen(req, timeout=180) as r:
         return json.loads(r.read())
 

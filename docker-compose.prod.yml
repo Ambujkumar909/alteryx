@@ -15,8 +15,26 @@ services:
     environment:
       - VELOCITY_DATA=/data
       - VELOCITY_IN_DOCKER=1
+      - VELOCITY_DB_URL=postgresql://velocity:${DB_PASSWORD:?set DB_PASSWORD in .env}@db:5432/velocity
+      - VELOCITY_JWT_SECRET=${JWT_SECRET:?set JWT_SECRET in .env (openssl rand -base64 48)}
+      - VELOCITY_ADMIN_EMAIL=${ADMIN_EMAIL:-admin@ddecor.com}
+      - VELOCITY_ADMIN_PASSWORD=${ADMIN_PASSWORD:?set ADMIN_PASSWORD in .env}
+    depends_on:
+      - db
     restart: unless-stopped
     # no ports: — only the web proxy can reach it on the compose network
+
+  # security store: users, sessions, dataset ownership, audit log (RLS-enforced)
+  db:
+    image: postgres:16-alpine
+    environment:
+      - POSTGRES_USER=velocity
+      - POSTGRES_PASSWORD=${DB_PASSWORD:?set DB_PASSWORD in .env}
+      - POSTGRES_DB=velocity
+    volumes:
+      - auth_data:/var/lib/postgresql/data
+    restart: unless-stopped
+    # no ports: — never reachable from outside the compose network
 
   web:
     build: ./frontend
@@ -35,3 +53,4 @@ services:
 
 volumes:
   velocity_data:
+  auth_data:

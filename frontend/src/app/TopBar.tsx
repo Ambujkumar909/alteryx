@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Icon } from '../shared/ui/Icon';
 import { useStore } from '../shared/store';
 import { useAuth } from '../shared/auth';
+import { useAdmin, type AdminPanel } from '../shared/admin';
 import { useTheme } from '../shared/theme';
 import { MenuBar } from './MenuBar';
 
@@ -92,6 +93,7 @@ function ThemeToggle() {
 function UserMenu() {
   const user = useAuth((s) => s.user);
   const signOut = useAuth((s) => s.signOut);
+  const openAdmin = useAdmin((s) => s.openAdmin);
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const timer = useRef<number | undefined>(undefined);
@@ -117,7 +119,8 @@ function UserMenu() {
   };
 
   if (!user) return null;
-  const providerLabel = user.provider === 'password' ? 'Email' : user.provider === 'microsoft' ? 'Microsoft 365' : 'Google';
+  const isAdmin = user.role === 'admin';
+  const go = (panel: AdminPanel) => { setOpen(false); openAdmin(panel); };
 
   return (
     <div className="v-usermenu" ref={ref} onMouseEnter={openNow} onMouseLeave={closeSoon}>
@@ -134,15 +137,31 @@ function UserMenu() {
             </div>
           </div>
           <div className="v-usermenu-meta">
-            <span className="v-usermenu-badge">
-              <Icon name="ShieldCheck" size={12} /> {providerLabel}
+            <span className={`v-usermenu-badge${isAdmin ? ' admin' : ''}`}>
+              <Icon name={isAdmin ? 'ShieldCheck' : 'User'} size={12} />
+              {isAdmin ? 'Administrator' : 'User'}
             </span>
-            <span className="v-usermenu-badge">{user.role}</span>
           </div>
           <div className="v-usermenu-sep" />
-          <button className="v-usermenu-item" onClick={() => setOpen(false)}>
-            <Icon name="Settings" size={15} /> Preferences
+          <button className="v-usermenu-item" onClick={() => go('password')}>
+            <Icon name="KeyRound" size={15} /> Change password
           </button>
+          {isAdmin && (
+            <>
+              <div className="v-usermenu-sep" />
+              <div className="v-usermenu-label">Administration</div>
+              <button className="v-usermenu-item" onClick={() => go('users')}>
+                <Icon name="Users" size={15} /> User management
+              </button>
+              <button className="v-usermenu-item" onClick={() => go('audit')}>
+                <Icon name="ScrollText" size={15} /> Audit log
+              </button>
+              <button className="v-usermenu-item" onClick={() => go('sessions')}>
+                <Icon name="MonitorSmartphone" size={15} /> Active sessions
+              </button>
+            </>
+          )}
+          <div className="v-usermenu-sep" />
           <button className="v-usermenu-item danger" onClick={signOut}>
             <Icon name="LogOut" size={15} /> Sign out
           </button>

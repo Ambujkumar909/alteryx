@@ -10,10 +10,31 @@ services:
     environment:
       - VELOCITY_DATA=/data
       - VELOCITY_IN_DOCKER=1
+      - VELOCITY_DEV=1
+      - VELOCITY_DB_URL=postgresql://velocity:velocity@db:5432/velocity
+      - VELOCITY_LOGIN_RATE=500   # dev: the security suite does many logins; prod default is 30
+    depends_on:
+      - db
     # lets the container reach services on the host machine (e.g. a local Postgres)
     # via host.docker.internal, including on Linux hosts
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+
+  # security store: users, sessions, dataset ownership, audit log (RLS-enforced)
+  db:
+    image: postgres:16-alpine
+    environment:
+      - POSTGRES_USER=velocity
+      - POSTGRES_PASSWORD=velocity
+      - POSTGRES_DB=velocity
+    volumes:
+      - auth_data:/var/lib/postgresql/data
+    # dev only: exposed so the security test suite can inject a tamper and
+    # confirm the audit chain verifier catches it. The prod compose does NOT
+    # publish this port.
+    ports:
+      - "55432:5432"
     restart: unless-stopped
 
   minio:
@@ -43,5 +64,6 @@ services:
 
 volumes:
   velocity_data:
+  auth_data:
   minio_data:
   pg_data:

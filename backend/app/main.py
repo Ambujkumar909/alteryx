@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import duckdb
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -72,12 +72,56 @@ def _sweep_orphans() -> None:
             pass
     if removed:
         print(f"[velocity] startup sweep removed {removed} orphaned data files")
+# Cookies (credentials) require an explicit origin, never "*". In production the
+# SPA is same-origin behind nginx so CORS never applies; in dev the Vite server
+# is a different port, so allow localhost/127.0.0.1 on any port with credentials.
+# Extra origins can be supplied via VELOCITY_CORS_ORIGINS (comma-separated).
+_extra = [o.strip() for o in os.environ.get("VELOCITY_CORS_ORIGINS", "").split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_extra,
+    allow_origin_regex=r"https?://(localhost|127\.0\.0\.1)(:\d+)?",
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# --------------------------------------------------------------- security ---
+from . import security  # noqa: E402
+from fastapi.responses import JSONResponse  # noqa: E402
+
+app.include_router(security.router)
+
+
+@app.on_event("startup")
+def _security_startup() -> None:
+    security.init_db()
+    # datasets that predate user management belong to the first administrator
+    security.adopt_orphans(list(CATALOG.keys()))
+
+
+@app.middleware("http")
+async def _auth_gate(request, call_next):
+    p = request.url.path
+    # CORS preflight carries no credentials — let the CORS middleware answer it.
+    protected = (request.method != "OPTIONS" and p.startswith("/api") and not (
+        p in security.PUBLIC_PATHS or p.startswith("/api/auth/oidc/")))
+    if protected:
+        try:
+            request.state.user = security.current_user(request)
+        except HTTPException as e:
+            return JSONResponse({"detail": e.detail}, status_code=e.status_code)
+        # a reset password must actually be changed before anything else works
+        if request.state.user.get("must_change") and p not in (
+                "/api/auth/change-password", "/api/auth/me", "/api/auth/logout"):
+            return JSONResponse(
+                {"detail": "Password change required before continuing"},
+                status_code=403)
+    return await call_next(request)
+
+
+def _user(request) -> dict:
+    return request.state.user
 
 
 def con() -> duckdb.DuckDBPyConnection:
@@ -1024,8 +1068,10 @@ def health() -> dict[str, Any]:
 
 
 @app.get("/api/datasets")
-def list_datasets() -> list[DatasetInfo]:
-    return [_dataset_info(k, v) for k, v in CATALOG.items()]
+def list_datasets(request: Request) -> list[DatasetInfo]:
+    mine = security.visible_datasets(_user(request))
+    return [_dataset_info(k, v) for k, v in CATALOG.items()
+            if mine is None or k in mine]
 
 
 @app.post("/api/import/yxmd")
@@ -1050,7 +1096,7 @@ async def import_yxmd(file: UploadFile = File(...),
 
 
 @app.post("/api/datasets", response_model=DatasetInfo)
-async def upload_dataset(file: UploadFile = File(...)) -> DatasetInfo:
+async def upload_dataset(request: Request, file: UploadFile = File(...)) -> DatasetInfo:
     dsid = uuid.uuid4().hex[:12]
     name = file.filename or f"dataset-{dsid}"
     raw = UPLOAD_DIR / f"{dsid}_{name}"
@@ -1093,11 +1139,15 @@ async def upload_dataset(file: UploadFile = File(...)) -> DatasetInfo:
         "opts": {"sheet": None, "firstRowHeader": None, "startLine": 1},
     }
     save_catalog(CATALOG)
+    security.record_dataset(dsid, _user(request), name)
+    security.audit("dataset.uploaded", _user(request), {"dsid": dsid, "name": name}, request)
     return _dataset_info(dsid, CATALOG[dsid])
 
 
 @app.delete("/api/datasets/{dsid}")
-def delete_dataset(dsid: str) -> dict[str, bool]:
+def delete_dataset(dsid: str, request: Request) -> dict[str, bool]:
+    security.assert_dataset_access(dsid, _user(request))
+    security.audit("dataset.deleted", _user(request), {"dsid": dsid}, request)
     meta = CATALOG.pop(dsid, None)
     if meta:
         for key in ("parquet", "raw"):
@@ -1112,7 +1162,8 @@ def delete_dataset(dsid: str) -> dict[str, bool]:
 
 
 @app.get("/api/datasets/{dsid}/preview")
-def preview_dataset(dsid: str, offset: int = 0, limit: int = 200) -> dict[str, Any]:
+def preview_dataset(dsid: str, request: Request, offset: int = 0, limit: int = 200) -> dict[str, Any]:
+    security.assert_dataset_access(dsid, _user(request))
     if dsid not in CATALOG:
         raise HTTPException(404, "Unknown dataset")
     c = con()
@@ -1129,7 +1180,8 @@ class ReparseReq(BaseModel):
 
 
 @app.post("/api/datasets/{dsid}/reparse", response_model=DatasetInfo)
-def reparse_dataset(dsid: str, req: ReparseReq) -> DatasetInfo:
+def reparse_dataset(dsid: str, req: ReparseReq, request: Request) -> DatasetInfo:
+    security.assert_dataset_access(dsid, _user(request))
     """Re-read the original uploaded file with new read options (sheet / header /
     start line) and refresh the dataset in place. This is what makes the Input
     Data tool's Excel-sheet and header options actually take effect."""
@@ -1168,6 +1220,7 @@ def reparse_dataset(dsid: str, req: ReparseReq) -> DatasetInfo:
         "opts": {"sheet": req.sheet, "firstRowHeader": req.firstRowHeader, "startLine": start_line},
     })
     save_catalog(CATALOG)
+    security.record_dataset(dsid, _user(request), str(locals().get('name') or ''))
     return _dataset_info(dsid, meta)
 
 
@@ -1253,7 +1306,7 @@ class ImportRequest(BaseModel):
     limit: int = 0
 
 
-def _import_conn(conn: dict, req: ImportRequest) -> DatasetInfo:
+def _import_conn(conn: dict, req: ImportRequest, owner: 'dict | None' = None) -> DatasetInfo:
     """Read a table/query from any connection dict (saved or ephemeral) into a
     Velocity dataset. Does not persist the connection itself."""
     try:
@@ -1278,14 +1331,16 @@ def _import_conn(conn: dict, req: ImportRequest) -> DatasetInfo:
     name = f"{conn.get('name') or conn.get('database', 'db')} · {label}"
     CATALOG[dsid] = {"name": name, "parquet": str(parquet), "rows": rows, "columns": cols}
     save_catalog(CATALOG)
+    if owner:
+        security.record_dataset(dsid, owner, str(locals().get('name') or ''))
     return DatasetInfo(id=dsid, name=name, rows=rows, columns=cols)
 
 
 @app.post("/api/connections/{cid}/import", response_model=DatasetInfo)
-def import_from_connection(cid: str, req: ImportRequest) -> DatasetInfo:
+def import_from_connection(cid: str, req: ImportRequest, request: Request) -> DatasetInfo:
     if cid not in CONNS:
         raise HTTPException(404, "Unknown connection")
-    return _import_conn(CONNS[cid], req)
+    return _import_conn(CONNS[cid], req, _user(request))
 
 
 class EphemeralImportRequest(ConnRequest):
@@ -1296,12 +1351,12 @@ class EphemeralImportRequest(ConnRequest):
 
 
 @app.post("/api/connections/import", response_model=DatasetInfo)
-def import_ephemeral(req: EphemeralImportRequest) -> DatasetInfo:
+def import_ephemeral(req: EphemeralImportRequest, request: Request) -> DatasetInfo:
     """Import from an UNSAVED connection (the 'Connect' path): the caller passes
     the credentials each time; nothing is persisted to the connection list."""
     conn = {k: getattr(req, k) for k in ("name", "type", "host", "port", "database", "user", "password")}
     imp = ImportRequest(schema_name=req.schema_name, table=req.table, query=req.query, limit=req.limit)
-    return _import_conn(conn, imp)
+    return _import_conn(conn, imp, _user(request))
 
 
 class DbWriteRequest(BaseModel):
@@ -1362,7 +1417,8 @@ class S3ExportRequest(BaseModel):
 
 
 @app.post("/api/export/s3")
-def export_s3(req: S3ExportRequest) -> dict[str, Any]:
+def export_s3(req: S3ExportRequest, request: Request) -> dict[str, Any]:
+    security.assert_workflow_access(req.workflow, _user(request))
     c = con()
     register_views(c, _wf_ids(req.workflow))
     register_makegroups(c, req.workflow)
@@ -1433,7 +1489,7 @@ def export_delta(req: DeltaExportRequest) -> dict[str, Any]:
 
 
 # ------------------------- connector imports (S3/REST/Delta/Directory) -----
-def _register_parquet(name: str, parquet: Path) -> DatasetInfo:
+def _register_parquet(name: str, parquet: Path, owner: 'dict | None' = None) -> DatasetInfo:
     dsid = uuid.uuid4().hex[:12]
     final = PARQUET_DIR / f"{dsid}.parquet"
     if parquet != final:
@@ -1445,6 +1501,8 @@ def _register_parquet(name: str, parquet: Path) -> DatasetInfo:
     c.close()
     CATALOG[dsid] = {"name": name, "parquet": str(final), "rows": rows, "columns": cols}
     save_catalog(CATALOG)
+    if owner:
+        security.record_dataset(dsid, owner, str(locals().get('name') or ''))
     return DatasetInfo(id=dsid, name=name, rows=rows, columns=cols)
 
 
@@ -1468,7 +1526,7 @@ class S3Request(BaseModel):
 
 
 @app.post("/api/import/s3", response_model=DatasetInfo)
-def import_s3(req: S3Request) -> DatasetInfo:
+def import_s3(request: Request, req: S3Request) -> DatasetInfo:
     tmp = PARQUET_DIR / f"tmp_{uuid.uuid4().hex[:8]}.parquet"
     c = con()
     try:
@@ -1483,7 +1541,7 @@ def import_s3(req: S3Request) -> DatasetInfo:
         c.close()
         raise HTTPException(400, f"S3 import failed: {e}") from e
     c.close()
-    return _register_parquet(f"s3://{req.bucket}/{req.key}", tmp)
+    return _register_parquet(f"s3://{req.bucket}/{req.key}", tmp, _user(request))
 
 
 class DeltaRequest(BaseModel):
@@ -1495,7 +1553,7 @@ class DeltaRequest(BaseModel):
 
 
 @app.post("/api/import/delta", response_model=DatasetInfo)
-def import_delta(req: DeltaRequest) -> DatasetInfo:
+def import_delta(request: Request, req: DeltaRequest) -> DatasetInfo:
     tmp = PARQUET_DIR / f"tmp_{uuid.uuid4().hex[:8]}.parquet"
     c = con()
     try:
@@ -1511,7 +1569,7 @@ def import_delta(req: DeltaRequest) -> DatasetInfo:
         c.close()
         raise HTTPException(400, f"Delta import failed: {e}") from e
     c.close()
-    return _register_parquet(f"delta:{req.path}", tmp)
+    return _register_parquet(f"delta:{req.path}", tmp, _user(request))
 
 
 class RestRequest(BaseModel):
@@ -1523,7 +1581,7 @@ class RestRequest(BaseModel):
 
 
 @app.post("/api/import/rest", response_model=DatasetInfo)
-def import_rest(req: RestRequest) -> DatasetInfo:
+def import_rest(request: Request, req: RestRequest) -> DatasetInfo:
     import urllib.request
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -1561,7 +1619,7 @@ def import_rest(req: RestRequest) -> DatasetInfo:
     tbl = pa.Table.from_pylist(norm) if norm else pa.table({})
     tmp = PARQUET_DIR / f"tmp_{uuid.uuid4().hex[:8]}.parquet"
     pq.write_table(tbl, str(tmp))
-    return _register_parquet(f"REST {req.url}", tmp)
+    return _register_parquet(f"REST {req.url}", tmp, _user(request))
 
 
 class DirRequest(BaseModel):
@@ -1571,7 +1629,7 @@ class DirRequest(BaseModel):
 
 
 @app.post("/api/import/directory", response_model=DatasetInfo)
-def import_directory(req: DirRequest) -> DatasetInfo:
+def import_directory(request: Request, req: DirRequest) -> DatasetInfo:
     import pyarrow as pa
     import pyarrow.parquet as pq
     from datetime import datetime, timezone
@@ -1593,7 +1651,7 @@ def import_directory(req: DirRequest) -> DatasetInfo:
     tbl = pa.Table.from_pylist(rows) if rows else pa.table({"FullPath": pa.array([], pa.string())})
     tmp = PARQUET_DIR / f"tmp_{uuid.uuid4().hex[:8]}.parquet"
     pq.write_table(tbl, str(tmp))
-    return _register_parquet(f"dir:{req.path}", tmp)
+    return _register_parquet(f"dir:{req.path}", tmp, _user(request))
 
 
 class RunRequest(BaseModel):
@@ -1638,7 +1696,8 @@ def _expand_batch_macros(c: duckdb.DuckDBPyConnection, workflow: dict) -> dict:
 
 
 @app.post("/api/run")
-def run(req: RunRequest) -> dict[str, Any]:
+def run(req: RunRequest, request: Request) -> dict[str, Any]:
+    security.assert_workflow_access(req.workflow, _user(request))
     c = con()
     register_views(c, _wf_ids(req.workflow))
     req.workflow = _expand_batch_macros(c, req.workflow)
@@ -1668,7 +1727,12 @@ class RunGraphRequest(BaseModel):
 
 
 @app.post("/api/run/graph")
-def run_graph(req: RunGraphRequest):
+def run_graph(req: RunGraphRequest, request: Request):
+    user = _user(request)
+    security.assert_workflow_access(req.workflow, user)
+    security.audit("workflow.run.started", user,
+                   {"name": req.workflow.get("name", ""),
+                    "nodes": len(req.workflow.get("nodes", []))}, request)
     """Execute the WHOLE workflow on the engine, streaming one NDJSON event per
     node in topological order.
 
@@ -1738,6 +1802,7 @@ def run_graph(req: RunGraphRequest):
             # sum of the nodes, not a recompile of every prefix chain.
             overrides: dict[tuple[str, str], str] = {}
             dead: set[str] = set()          # nodes downstream of an error
+            _nerr = [0]
             t_all = time.perf_counter()
             total_rows = 0
             nodes_run = 0
@@ -1786,6 +1851,7 @@ def run_graph(req: RunGraphRequest):
                         break
                 ms = round((time.perf_counter() - t0) * 1000, 1)
                 if err is not None:
+                    _nerr[0] += 1
                     dead.update(_descendants(edges, nid))
                     yield json.dumps({"nodeId": nid, "status": "error",
                                       "message": err[:500], "ms": ms}) + "\n"
@@ -1796,9 +1862,14 @@ def run_graph(req: RunGraphRequest):
                     yield json.dumps({"nodeId": nid, "status": "done",
                                       "rows": rows_out, "counts": counts,
                                       "ms": ms}) + "\n"
+            run_ms = round((time.perf_counter() - t_all) * 1000, 1)
+            security.audit("workflow.run.finished", user,
+                           {"name": req.workflow.get("name", ""),
+                            "nodesRun": nodes_run, "totalRows": total_rows,
+                            "errors": _nerr[0], "ms": run_ms}, request)
             yield json.dumps({"done": True, "nodesRun": nodes_run,
                               "totalRows": total_rows,
-                              "ms": round((time.perf_counter() - t_all) * 1000, 1)}) + "\n"
+                              "ms": run_ms}) + "\n"
         finally:
             c.close()
 
@@ -1823,7 +1894,8 @@ class InDbWriteRequest(BaseModel):
 
 
 @app.post("/api/indb/write")
-def indb_write(req: InDbWriteRequest) -> dict[str, Any]:
+def indb_write(req: InDbWriteRequest, request: Request) -> dict[str, Any]:
+    security.assert_workflow_access(req.workflow, _user(request))
     """In-DB Write: CREATE TABLE ... AS <composed remote SQL> — executes entirely
     on the remote database, no data crosses the wire."""
     nodes = {n["id"]: n for n in req.workflow.get("nodes", [])}
@@ -2030,7 +2102,10 @@ def _html_to_pdf(html_doc: str) -> "bytes | None":
 
 
 @app.post("/api/render")
-def render_report(req: RenderRequest):
+def render_report(req: RenderRequest, request: Request):
+    security.assert_workflow_access(req.workflow, _user(request))
+    security.audit("workflow.render", _user(request),
+                   {"name": req.workflow.get("name", "")}, request)
     """Compose the reporting chain into a self-contained HTML document
     (browser-downloadable; print-to-PDF ready). Charts render as inline SVG.
     groupBy -> Alteryx 'Group Data Into Separate Reports': one document per
@@ -2109,7 +2184,8 @@ def render_report(req: RenderRequest):
 
 
 @app.post("/api/chart")
-def chart_svg(req: RenderRequest) -> dict[str, Any]:
+def chart_svg(req: RenderRequest, request: Request) -> dict[str, Any]:
+    security.assert_workflow_access(req.workflow, _user(request))
     """Render a Chart node to SVG using the SAME engine as reports — the preview
     is guaranteed to match the rendered document."""
     from .charts import svg_chart
@@ -2151,7 +2227,10 @@ class EmailRequest(BaseModel):
 
 
 @app.post("/api/report/email")
-def email_report(req: EmailRequest) -> dict[str, Any]:
+def email_report(req: EmailRequest, request: Request) -> dict[str, Any]:
+    security.assert_workflow_access(req.workflow, _user(request))
+    security.audit("email.requested", _user(request),
+                   {"dryRun": bool(getattr(req, "dryRun", True))}, request)
     """Email tool: render this node's report chain and send it via SMTP.
     SMTP settings live on the node config (smtpHost/smtpPort/smtpUser/smtpPass/
     fromAddr/encryption) — Alteryx-style 'runs as the last tool'."""
@@ -2297,7 +2376,8 @@ def email_report(req: EmailRequest) -> dict[str, Any]:
 
 
 @app.post("/api/schema")
-def schema_only(req: RunRequest) -> dict[str, Any]:
+def schema_only(req: RunRequest, request: Request) -> dict[str, Any]:
+    security.assert_workflow_access(req.workflow, _user(request))
     """Fast schema-only fetch for column pickers: compile the node and read its
     output columns via LIMIT 0 — NO count(*) and NO data scan, so dropdowns load
     instantly and never contend on the DB lock the way a full run does."""

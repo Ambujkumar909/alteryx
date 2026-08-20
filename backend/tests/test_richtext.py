@@ -11,6 +11,7 @@ import xml.etree.ElementTree as _ET
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 from harness import upload_csv, WF, Suite, _post_json
+from harness import auth_headers  # noqa: E402
 from app import yxmd, report
 
 S = Suite('Velocity — Report Text rich formatting')
@@ -206,7 +207,7 @@ def pdf_pages(cfg):
                        'groupBy': '', 'format': 'pdf'}).encode()
     import urllib.request, fitz
     req = urllib.request.Request('http://localhost:8000/api/render', data=body,
-                                 headers={'Content-Type': 'application/json'})
+                                 headers={'Content-Type': 'application/json', **auth_headers()})
     with urllib.request.urlopen(req, timeout=180) as resp:
         d = fitz.open(stream=resp.read(), filetype='pdf')
     return d
@@ -236,7 +237,7 @@ def furniture(render_cfg, text_cfg=None):
                        'groupBy': '', 'format': 'pdf'}).encode()
     import urllib.request, fitz
     req = urllib.request.Request('http://localhost:8000/api/render', data=body,
-                                 headers={'Content-Type': 'application/json'})
+                                 headers={'Content-Type': 'application/json', **auth_headers()})
     with urllib.request.urlopen(req, timeout=180) as resp:
         return fitz.open(stream=resp.read(), filetype='pdf')
 
@@ -309,7 +310,7 @@ def _span_width(family):
                        'groupBy': '', 'format': 'pdf'}).encode()
     import urllib.request, fitz
     req = urllib.request.Request('http://localhost:8000/api/render', data=body,
-                                 headers={'Content-Type': 'application/json'})
+                                 headers={'Content-Type': 'application/json', **auth_headers()})
     with urllib.request.urlopen(req, timeout=180) as resp:
         d = fitz.open(stream=resp.read(), filetype='pdf')
     for b in d[0].get_text('dict')['blocks']:
@@ -337,7 +338,7 @@ def _bold_faces():
                        'groupBy': '', 'format': 'pdf'}).encode()
     import urllib.request, fitz
     req = urllib.request.Request('http://localhost:8000/api/render', data=body,
-                                 headers={'Content-Type': 'application/json'})
+                                 headers={'Content-Type': 'application/json', **auth_headers()})
     with urllib.request.urlopen(req, timeout=180) as resp:
         d = fitz.open(stream=resp.read(), filetype='pdf')
     return sorted({f[3].split('+')[-1] for f in d[0].get_fonts() if f[3]})
@@ -445,7 +446,7 @@ def _sectioned():
                        'groupBy': '', 'format': 'pdf'}).encode()
     import urllib.request, fitz
     req = urllib.request.Request('http://localhost:8000/api/render', data=body,
-                                 headers={'Content-Type': 'application/json'})
+                                 headers={'Content-Type': 'application/json', **auth_headers()})
     with urllib.request.urlopen(req, timeout=180) as resp:
         return fitz.open(stream=resp.read(), filetype='pdf')
 

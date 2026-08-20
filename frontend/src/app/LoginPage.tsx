@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { Icon } from '../shared/ui/Icon';
 import { useAuth, scorePassword } from '../shared/auth';
 import { useTheme } from '../shared/theme';
@@ -15,8 +15,6 @@ export function LoginPage() {
   const ssoSignIn = useAuth((s) => s.ssoSignIn);
   const busy = useAuth((s) => s.busy);
   const error = useAuth((s) => s.error);
-  const lockedUntil = useAuth((s) => s.lockedUntil);
-  const attemptsLeft = useAuth((s) => s.attemptsLeft);
   const clearError = useAuth((s) => s.clearError);
   const theme = useTheme((s) => s.theme);
   const toggleTheme = useTheme((s) => s.toggle);
@@ -26,22 +24,13 @@ export function LoginPage() {
   const [show, setShow] = useState(false);
   const [caps, setCaps] = useState(false);
   const [remember, setRemember] = useState(true);
-  const [cooldown, setCooldown] = useState(0);
+  const [cooldown] = useState(0);
   const pwRef = useRef<HTMLInputElement>(null);
 
   const strength = useMemo(() => scorePassword(password), [password]);
 
-  // lockout countdown
-  useEffect(() => {
-    if (lockedUntil <= Date.now()) {
-      setCooldown(0);
-      return;
-    }
-    const tick = () => setCooldown(Math.max(0, Math.ceil((lockedUntil - Date.now()) / 1000)));
-    tick();
-    const iv = setInterval(tick, 500);
-    return () => clearInterval(iv);
-  }, [lockedUntil]);
+  // The server owns lockout (per-account, in the DB) and reports it in the
+  // error message; the UI just surfaces that text.
 
   const onSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -211,12 +200,6 @@ export function LoginPage() {
               <span>{error}</span>
             </div>
           )}
-          {!error && attemptsLeft < 5 && attemptsLeft > 0 && (
-            <div className="v-login-warn">
-              <Icon name="Info" size={13} /> {attemptsLeft} attempt{attemptsLeft === 1 ? '' : 's'} left before lockout.
-            </div>
-          )}
-
           <button type="submit" className="v-login-submit" disabled={busy || locked}>
             {busy ? (
               <>
@@ -234,7 +217,7 @@ export function LoginPage() {
           </button>
 
           <p className="v-login-hint">
-            <Icon name="Lightbulb" size={12} /> Demo: any <b>@ddecor.com</b> email with an 8+ character password, or use SSO.
+            <Icon name="ShieldCheck" size={12} /> Sign in with the account your administrator created, or use Microsoft 365.
           </p>
         </form>
 

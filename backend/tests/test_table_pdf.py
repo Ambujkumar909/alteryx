@@ -15,6 +15,7 @@ import sys, os, json, re, urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 from harness import upload_csv, WF, rows_of, Suite, _post_json, API
+from harness import auth_headers  # noqa: E402
 from app import yxmd
 
 S = Suite('Velocity — Report Table styling, Render page setup, Directory, Output')
@@ -198,7 +199,7 @@ def pdf_rect(render_cfg):
     body = json.dumps({'workflow': w.json(), 'nodeId': r, 'title': 'T',
                        'groupBy': '', 'format': 'pdf'}).encode()
     req = urllib.request.Request(API + '/api/render', data=body,
-                                 headers={'Content-Type': 'application/json'})
+                                 headers={'Content-Type': 'application/json', **auth_headers()})
     with urllib.request.urlopen(req, timeout=180) as resp:
         blob = resp.read()
     import fitz

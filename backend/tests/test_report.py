@@ -5,6 +5,7 @@ workflows are actually built out of.
 import sys, os, json
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from harness import upload_csv, WF, rows_of, Suite, _post_json
+from harness import auth_headers  # noqa: E402
 
 S = Suite('Velocity vs Alteryx — Arrange + Reporting chain')
 
@@ -179,7 +180,7 @@ def _pdf():
     body = json.dumps({'workflow': w.json(), 'nodeId': r, 'title': 'T',
                        'groupBy': '', 'format': 'pdf'}).encode()
     req = urllib.request.Request('http://localhost:8000/api/render', data=body,
-                                 headers={'Content-Type': 'application/json'})
+                                 headers={'Content-Type': 'application/json', **auth_headers()})
     with urllib.request.urlopen(req, timeout=180) as resp:
         return resp.read()[:5]
 S.run(T, 'PDF output is a real PDF', _pdf, b'%PDF-', 'WeasyPrint path must actually produce a PDF')

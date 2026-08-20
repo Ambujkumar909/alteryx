@@ -22,7 +22,25 @@ python backend/tests/verify_real_sm.py    # REAL SM mapping workbooks incl. 77k-
 python backend/tests/verify_all_stages.py # EVERY stage of 1 Click Performa, 1,001,415 cells
 python backend/tests/verify_performa_all_tools.py # EVERY enabled tool of Performa, per-node chain of custody
 python backend/tests/verify_degrowth_email.py     # EVERY enabled tool of Degrowth + email on seed data
+python backend/tests/test_security.py             # 307 cases — auth, RBAC, RLS, sessions, audit
 ```
+
+## Security (user management + audit)
+
+`test_security.py` (307 cases) exercises the whole identity surface against the
+running engine + Postgres: password auth (argon2id) with lockout, JWT access +
+rotating refresh tokens **with replay detection**, RBAC on every admin
+endpoint, database-enforced **Row-Level Security** (dataset ownership, workflow
+access, audit visibility — proven by real cross-user isolation, not just app
+checks), the account lifecycle (create/disable/role/reset), the must-change
+gate, a wide **injection battery** (SQLi/XSS/control chars — the users and
+audit tables must survive intact), and the **tamper-evident audit hash chain**
+including a real row mutation the verifier must catch. The suites authenticate
+as the seeded admin via `harness.auth_headers()`; every `/api` call now
+requires a signed-in user. Notes: the app connects to Postgres as a role that
+**drops to a non-superuser (`velocity_app`) per statement**, because a
+superuser bypasses RLS even under FORCE; the DB is exposed on `55432` in the
+dev compose only so the tamper test can inject a mutation.
 
 `verify_performa_all_tools.py` runs all ~55 enabled nodes of the real Performa
 workflow and diffs each output against an independent Python recomputation of

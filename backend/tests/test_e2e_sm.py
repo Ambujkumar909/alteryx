@@ -8,6 +8,7 @@ reproduces Alteryx's result, not merely that the query executed.
 import sys, os, io, json, urllib.request, uuid
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from harness import upload_csv, rows_of, Suite, _post_json, API
+from harness import auth_headers  # noqa: E402
 
 WF_PATH = ("C:/Users/ambuj/Downloads/alteryx/smple_workflow/"
            "SM File Cleaning Workflow (Normalized Shipper) v5 16022026 - Apr25 to Mar26h - Copy.yxmd")
@@ -65,7 +66,8 @@ def import_yxmd(path):
     body.write(open(path, 'rb').read())
     body.write(f'\r\n--{boundary}--\r\n'.encode())
     req = urllib.request.Request(API + '/api/import/yxmd', data=body.getvalue(),
-                                 headers={'Content-Type': f'multipart/form-data; boundary={boundary}'})
+                                 headers={'Content-Type': f'multipart/form-data; boundary={boundary}',
+                                          **auth_headers()})
     with urllib.request.urlopen(req, timeout=180) as r:
         return json.loads(r.read())
 

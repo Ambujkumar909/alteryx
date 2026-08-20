@@ -12,6 +12,7 @@ import sys, os, io, json, uuid, urllib.request, urllib.error
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 from harness import upload_csv, WF, rows_of, Suite, _post_json, API
+from harness import auth_headers  # noqa: E402
 from app import yxmd
 from registry_anchors import tool_anchors
 
@@ -380,7 +381,7 @@ def _http_import(payload: bytes, name='t.yxmd'):
     body = (f'--{b}\r\nContent-Disposition: form-data; name="file"; filename="{name}"\r\n'
             f'Content-Type: application/xml\r\n\r\n').encode() + payload + f'\r\n--{b}--\r\n'.encode()
     req = urllib.request.Request(API + '/api/import/yxmd', data=body,
-                                 headers={'Content-Type': f'multipart/form-data; boundary={b}'})
+                                 headers={'Content-Type': f'multipart/form-data; boundary={b}', **auth_headers()})
     try:
         with urllib.request.urlopen(req, timeout=120) as r:
             return r.status, json.loads(r.read())

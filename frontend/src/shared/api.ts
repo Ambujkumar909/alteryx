@@ -5,6 +5,7 @@
    ========================================================================= */
 
 import type { Schema, Table } from './types';
+import { currentToken } from './net';
 
 const BASE = (import.meta.env.VITE_API_URL as string | undefined) ?? 'http://localhost:8000';
 
@@ -129,6 +130,11 @@ export function uploadDataset(
     const xhr = new XMLHttpRequest();
     xhr.open('POST', `${BASE}/api/datasets`);
     xhr.responseType = 'json';
+    // The fetch interceptor doesn't cover XHR — authenticate the upload
+    // explicitly: send the session cookie and the in-memory bearer token.
+    xhr.withCredentials = true;
+    const tok = currentToken();
+    if (tok) xhr.setRequestHeader('Authorization', `Bearer ${tok}`);
     const totalMB = file.size / 1e6;
     if (signal) signal.addEventListener('abort', () => xhr.abort(), { once: true });
     xhr.upload.onprogress = (e) => {

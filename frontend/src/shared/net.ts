@@ -19,6 +19,11 @@ let _refresh: () => Promise<string | null> = async () => null;
 let _onLogout: () => void = () => {};
 let _installed = false;
 
+/** Current in-memory access token, for the XHR upload path (fetch is patched). */
+export function currentToken(): string | null {
+  return _getToken();
+}
+
 export function configureAuth(opts: {
   base: string;
   getToken: () => string | null;

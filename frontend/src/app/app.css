@@ -501,6 +501,7 @@
 .v-nest-back { z-index: 1001; background: rgba(10,8,16,.5); backdrop-filter: blur(4px); }
 .v-modal.v-newuser { width: min(460px, 94vw); overflow: hidden; padding: 0; }
 .v-newuser-hero { display: flex; gap: var(--sp-3); align-items: flex-start; padding: var(--sp-4);
+  flex-shrink: 0;
   background: linear-gradient(135deg, color-mix(in srgb, var(--v-accent) 16%, transparent), transparent 70%);
   border-bottom: 1px solid var(--v-line); }
 .v-newuser-mark { display: inline-flex; align-items: center; justify-content: center;
@@ -509,7 +510,15 @@
   box-shadow: 0 6px 18px color-mix(in srgb, var(--v-accent) 40%, transparent); }
 .v-newuser-hero h3 { font-size: var(--fs-15); font-weight: 650; }
 .v-newuser-hero p { font-size: var(--fs-12); color: var(--v-text-dim); margin-top: 3px; line-height: 1.45; }
-.v-newuser-body { padding: var(--sp-4); display: flex; flex-direction: column; gap: var(--sp-3); }
+/* Scrolls like the standard .v-modal-body (which has overflow:auto;flex:1).
+   This dialog uses its own class and never got either, so on a short viewport
+   the 5 fields + 2 role cards outgrew the modal's max-height of min(80vh,720px)
+   and .v-newuser's overflow:hidden clipped the footer -- the Create user button
+   was unreachable with no way to scroll to it. min-height:0 is required too: a
+   flex item defaults to min-height:auto and refuses to shrink below its content,
+   so overflow-y alone would not have helped. */
+.v-newuser-body { padding: var(--sp-4); display: flex; flex-direction: column; gap: var(--sp-3);
+  flex: 1; min-height: 0; overflow-y: auto; }
 .v-newuser-input { display: flex; align-items: center; gap: 8px; padding: 0 11px;
   background: var(--v-bg-base); border: 1px solid var(--v-line); border-radius: var(--r-md);
   transition: border-color .12s, box-shadow .12s; }
@@ -534,7 +543,8 @@
 .v-role-opt.on svg { color: var(--v-accent); }
 .v-role-opt b { font-size: var(--fs-12); color: var(--v-text); }
 .v-role-opt span { font-size: var(--fs-10); color: var(--v-text-dim); line-height: 1.35; }
-.v-newuser .v-modal-ft { padding: var(--sp-3) var(--sp-4); border-top: 1px solid var(--v-line); }
+.v-newuser .v-modal-ft { padding: var(--sp-3) var(--sp-4); border-top: 1px solid var(--v-line);
+  flex-shrink: 0; }
 
 .v-changepw { display: flex; flex-direction: column; gap: var(--sp-2);
   background: var(--v-bg-inset); border: 1px solid var(--v-line);

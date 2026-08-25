@@ -35,8 +35,8 @@ export const FlowEdge = memo(function FlowEdge({
         id={id}
         path={path}
         style={{
-          stroke: selected ? 'var(--v-brand-hi)' : done ? 'color-mix(in srgb, var(--v-ok) 55%, var(--v-line-strong))' : 'var(--v-line-strong)',
-          strokeWidth: selected ? 2.2 : 1.6,
+          stroke: selected ? 'var(--v-brand-hi)' : done ? 'color-mix(in srgb, var(--v-ok) 55%, var(--v-edge))' : 'var(--v-edge)',
+          strokeWidth: selected ? 2.6 : 2,
           transition: 'stroke 200ms',
         }}
       />

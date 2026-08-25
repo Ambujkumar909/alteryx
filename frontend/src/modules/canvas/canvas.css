@@ -179,11 +179,16 @@
 }
 .react-flow__handle.v-handle {
   position: static;
-  width: 11px;
-  height: 11px;
+  width: 12px;
+  height: 12px;
   border-radius: 50%;
   background: var(--v-bg-raised);
   border: 2px solid var(--nc);
+  /* Outer ring in --v-edge so the dot has a defined edge whatever the node's
+     category colour is: --nc alone can sit close to the canvas in light mode,
+     which left the ports as vague smudges. Resolves dark on light and light on
+     dark, so it is a definition step in both themes. */
+  box-shadow: 0 0 0 1px var(--v-edge);
   transform: none;
   transition: transform var(--dur-fast) var(--ease-spring), box-shadow var(--dur-fast);
 }
@@ -196,7 +201,8 @@
 .react-flow__handle.v-handle:hover,
 .react-flow__handle.v-handle.connectionindicator:hover {
   transform: scale(1.35);
-  box-shadow: 0 0 0 4px color-mix(in srgb, var(--nc) 22%, transparent);
+  box-shadow: 0 0 0 1px var(--v-edge),
+              0 0 0 4px color-mix(in srgb, var(--nc) 22%, transparent);
 }
 .react-flow__handle-connecting.v-handle {
   box-shadow: 0 0 0 4px var(--v-brand-glow);
@@ -214,6 +220,14 @@
 }
 .v-port-label.out {
   margin-right: 9px;
+}
+
+/* The line you drag before a connection exists. React Flow's default stroke is
+   #b1b1b7, roughly 1.9:1 on the light canvas, so the edge being created was as
+   invisible as the finished ones were. */
+.react-flow__connection-path {
+  stroke: var(--v-edge);
+  stroke-width: 2;
 }
 
 /* ---------------------------- comment node ---------------------------- */

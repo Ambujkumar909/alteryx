@@ -94,6 +94,11 @@
 
   --v-line: #241f38;
   --v-line-strong: #362d54;
+  /* Canvas edges and port rings. --v-line-strong was only 1.58:1 on the
+     canvas here (1.36:1 in light), well under the 3:1 WCAG minimum for
+     graphical objects -- connectors were invisible in both themes. This is
+     a separate token so borders stay subtle while connectors read clearly. */
+  --v-edge: #8078b8;          /* 5.05:1 on --v-bg-base */
   --v-line-soft: #191428;
 
   --v-text: #f2eefc;
@@ -145,6 +150,7 @@
 
   --v-line: #e5e7f1;
   --v-line-strong: #d2d5e6;
+  --v-edge: #5a6078;          /* 5.81:1 on --v-bg-base */
   --v-line-soft: #eef0f7;
 
   --v-text: #171627;

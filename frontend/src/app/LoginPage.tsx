@@ -85,7 +85,6 @@ export function LoginPage() {
         </div>
 
         <div className="v-login-brandfoot">
-          <span className="v-login-tag">Live beautiful</span>
           <span className="v-login-sec">
             <Icon name="ShieldCheck" size={13} /> SSO · role-based access · encrypted in transit &amp; at rest
           </span>
@@ -207,10 +206,6 @@ export function LoginPage() {
               </>
             )}
           </button>
-
-          <p className="v-login-hint">
-            <Icon name="ShieldCheck" size={12} /> Sign in with the account your administrator created, or use Microsoft 365.
-          </p>
         </form>
 
         <footer className="v-login-legal">

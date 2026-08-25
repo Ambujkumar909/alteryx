@@ -206,12 +206,6 @@
   gap: 16px;
   flex-wrap: wrap;
 }
-.v-login-tag {
-  font-family: var(--font-display);
-  font-style: italic;
-  font-size: 21px;
-  color: var(--v-text-dim);
-}
 .v-login-sec {
   display: inline-flex;
   align-items: center;
@@ -531,21 +525,6 @@
 /* Runs as a normal sentence. `display:flex` made every text node and the <b> a
    separate flex item, so the line broke into three ragged columns instead of
    wrapping as prose. */
-.v-login-hint {
-  font-size: 11.5px;
-  color: var(--v-text-muted);
-  margin: 3px 0 0;
-  line-height: 1.5;
-}
-.v-login-hint b {
-  color: var(--v-text-dim);
-  font-weight: 600;
-}
-.v-login-hint svg {
-  color: var(--v-brand-hi);
-  vertical-align: -2px;
-  margin-right: 5px;
-}
 
 .v-login-legal {
   display: flex;

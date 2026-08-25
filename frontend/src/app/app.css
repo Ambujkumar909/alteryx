@@ -541,7 +541,9 @@
   border-radius: var(--r-sm); padding: var(--sp-3); margin-bottom: var(--sp-3); max-width: 420px; }
 .v-field { display: flex; flex-direction: column; gap: 4px; }
 .v-field label { font-size: var(--fs-11); color: var(--v-text-dim); }
-.v-field input, .v-field select {
+/* Scoped to modals ONLY — the config panel also uses .v-field, and an unscoped
+   rule here overrode its selects' padding, clipping the selected text. */
+.v-modal .v-field input, .v-modal .v-field select {
   background: var(--v-bg-base); border: 1px solid var(--v-line);
   border-radius: var(--r-sm); padding: 8px 10px; font-size: var(--fs-13); color: var(--v-text); }
 .v-gate-back { z-index: 1000; backdrop-filter: blur(6px); }

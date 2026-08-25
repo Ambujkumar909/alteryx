@@ -2,6 +2,14 @@
 backend/scripts/pg.env
 *.env
 !*.env.example
+# corporate root CAs for Docker builds behind a TLS-intercepting proxy;
+# environment-specific, so the files stay local and only .gitkeep is tracked
+backend/certs/*
+!backend/certs/.gitkeep
+
+# machine-local dev overrides (VITE_API_URL etc.) - not matched by *.env
+*.env.local
+.env.local
 
 # ---- local data (user datasets, parquet cache, uploads, models) ----
 backend/app/data/
@@ -13,6 +21,7 @@ datasets/
 # The workbooks hold live dealer names/emails/sales; the .yxmd Email tools
 # carry live customer recipient lists; the PDFs are real dealer reports.
 Anupam Sir/
+Data_Dump/
 smple_workflow/
 Degrowth-Intimation.zip
 /*.pdf

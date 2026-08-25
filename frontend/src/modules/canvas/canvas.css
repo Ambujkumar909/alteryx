@@ -95,11 +95,11 @@
   min-height: 16px;
 }
 .v-node-sub {
-  /* was fs-11 in --v-text-muted: ~3:1 on the light card and effectively
-     unreadable at 11px. --v-text-dim resolves darker in light and brighter
-     in dark, so this is a contrast step in both themes, not a hardcode. */
+  /* Full --v-text (16.3:1 dark / 17.8:1 light) by request. Hierarchy against
+     the title is carried by size and face instead of colour: 12px mono here
+     against 13px/650 sans above. */
   font-size: var(--fs-12);
-  color: var(--v-text-dim);
+  color: var(--v-text);
   font-family: var(--font-mono);
   white-space: nowrap;
   overflow: hidden;
@@ -114,7 +114,7 @@
 }
 .v-metric {
   font-size: var(--fs-12);
-  color: var(--v-text-dim);
+  color: var(--v-text);
   display: inline-flex;
   align-items: center;
   gap: 3px;

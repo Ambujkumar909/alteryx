@@ -1,0 +1,67 @@
+# Velocity - production behind the host's SHARED reverse proxy.
+#
+#   docker compose -f docker-compose.proxied.yml up -d --build
+#
+# Use this instead of docker-compose.prod.yml on a host where an existing
+# `nginx_proxy` already owns 80/443 and fronts several apps over the
+# `shared_proxy` network. Nothing here publishes a host port: the shared proxy
+# reaches `web` by name on that network, exactly like the other apps on the box.
+# docker-compose.prod.yml remains the standalone deployment (own TLS, own 80/443).
+#
+# Requires the same .env as prod: DB_PASSWORD, JWT_SECRET, ADMIN_PASSWORD.
+# SERVER_NAME / cert vars are NOT needed - TLS lives at the shared proxy.
+
+services:
+  api:
+    build: ./backend
+    volumes:
+      - velocity_data:/data
+    environment:
+      - VELOCITY_DATA=/data
+      - VELOCITY_IN_DOCKER=1
+      - VELOCITY_DB_URL=postgresql://velocity:${DB_PASSWORD:?set DB_PASSWORD in .env}@db:5432/velocity
+      - VELOCITY_JWT_SECRET=${JWT_SECRET:?set JWT_SECRET in .env (openssl rand -hex 48)}
+      - VELOCITY_ADMIN_EMAIL=${ADMIN_EMAIL:-admin@ddecor.com}
+      - VELOCITY_ADMIN_PASSWORD=${ADMIN_PASSWORD:?set ADMIN_PASSWORD in .env}
+    depends_on:
+      - db
+    restart: unless-stopped
+    # no ports: only `web` on the internal network may reach the engine
+
+  # security store: users, sessions, dataset ownership, audit log (RLS-enforced)
+  db:
+    image: postgres:16-alpine
+    environment:
+      - POSTGRES_USER=velocity
+      - POSTGRES_PASSWORD=${DB_PASSWORD:?set DB_PASSWORD in .env}
+      - POSTGRES_DB=velocity
+    volumes:
+      - auth_data:/var/lib/postgresql/data
+    restart: unless-stopped
+    # no ports: never reachable from outside the compose network
+
+  web:
+    build: ./frontend      # VITE_API_URL unset => same-origin relative /api
+    # HTTP-only vhost swapped in over the image's TLS one. Bind-mounted rather
+    # than baked, so the same image serves both deployment shapes.
+    volumes:
+      - ./frontend/nginx.behind-proxy.conf.template:/etc/nginx/templates/default.conf.template:ro
+    networks:
+      default: {}      # reach `api`
+      shared_proxy:    # be reachable BY nginx_proxy
+        aliases:
+          # stable name for the nginx_proxy vhost: the container itself is
+          # alteryx-web-1, which is Compose's numbering and not a contract
+          - alteryx-web
+    depends_on:
+      - api
+    restart: unless-stopped
+    # no ports: the shared proxy connects over shared_proxy on port 80
+
+networks:
+  shared_proxy:
+    external: true
+
+volumes:
+  velocity_data:
+  auth_data:

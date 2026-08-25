@@ -1,0 +1,56 @@
+# Velocity behind a SHARED reverse proxy (this host runs `nginx_proxy` on 80/443
+# fronting many apps over the `shared_proxy` network).
+#
+# Plain HTTP only, deliberately: TLS terminates at the shared proxy, so doing it
+# again here would mean a second certificate and a fight over 443. Compare
+# nginx.conf.template, which is the standalone/TLS front door for a host where
+# Velocity owns those ports.
+#
+# server_name is a catch-all: the shared proxy already routed by Host, so
+# matching it again here only creates a way to get a 404 wrong.
+
+server {
+    listen 80;
+    server_name _;
+
+    # the Performa workbook alone is 56MB - leave generous headroom
+    client_max_body_size 512m;
+
+    gzip on;
+    gzip_types text/css application/javascript application/json image/svg+xml;
+
+    root  /usr/share/nginx/html;
+    index index.html;
+
+    # ---- engine API -------------------------------------------------------
+    location /api/ {
+        proxy_pass http://api:8000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        # the browser reached the shared proxy over TLS even though this hop is
+        # plain HTTP; tell the engine what the client actually used
+        proxy_set_header X-Forwarded-Proto $http_x_forwarded_proto;
+        # long-running workflow runs and 50MB+ workbook uploads
+        proxy_read_timeout  3600s;
+        proxy_send_timeout  3600s;
+        # /api/run/graph streams one NDJSON event per node - the canvas only
+        # animates live if every hop forwards each line as it arrives
+        proxy_buffering off;
+        # stream uploads straight to the engine instead of spooling to disk
+        proxy_request_buffering off;
+    }
+    location = /health {
+        proxy_pass http://api:8000/health;
+    }
+
+    # ---- SPA --------------------------------------------------------------
+    location /assets/ {
+        add_header Cache-Control "public, max-age=31536000, immutable";
+        try_files $uri =404;
+    }
+    location / {
+        add_header Cache-Control "no-cache";
+        try_files $uri $uri/ /index.html;
+    }
+}

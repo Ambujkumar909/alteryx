@@ -277,10 +277,15 @@
   margin: 0;
 }
 
+/* flex, not a fixed 1fr 1fr grid: with a single provider a two-column grid
+   leaves dead space beside the button. This fills the row for one button and
+   splits it evenly if another provider is added back. */
 .v-sso-row {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
+  display: flex;
   gap: 10px;
+}
+.v-sso-row > .v-sso {
+  flex: 1 1 0;
 }
 .v-sso {
   display: inline-flex;

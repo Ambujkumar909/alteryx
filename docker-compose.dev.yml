@@ -1,0 +1,85 @@
+# Velocity — full DEV stack in Docker (no local Python/Node/Postgres needed).
+#
+#   docker compose -f docker-compose.dev.yml up -d --build
+#   UI     -> http://localhost:5273
+#   engine -> http://localhost:8068
+#
+# Differs from docker-compose.yml (which runs only `api` and leaves the UI to a
+# host `npm run dev`): here the UI runs in a container too, with the source
+# bind-mounted so Vite hot-reload still works.
+
+services:
+  api:
+    build: ./backend
+    ports:
+      - "8068:8000"          # host 8068 -> container 8000
+    volumes:
+      - velocity_data:/data
+    environment:
+      - VELOCITY_DATA=/data
+      - VELOCITY_IN_DOCKER=1
+      - VELOCITY_DEV=1
+      - VELOCITY_DB_URL=postgresql://velocity:velocity@db:5432/velocity
+      - VELOCITY_LOGIN_RATE=500   # dev: the security suite does many logins
+      # same credentials as the host dev stack; must_change forces a reset on
+      # first login, and this seeds only when no admin exists yet
+      - VELOCITY_ADMIN_EMAIL=admin@ddecor.com
+      - VELOCITY_ADMIN_PASSWORD=change-Me!
+    depends_on:
+      - db
+    restart: unless-stopped
+
+  # security store: users, sessions, dataset ownership, audit log (RLS-enforced)
+  db:
+    image: postgres:16-alpine
+    environment:
+      - POSTGRES_USER=velocity
+      - POSTGRES_PASSWORD=velocity
+      - POSTGRES_DB=velocity
+    volumes:
+      - auth_data:/var/lib/postgresql/data
+    ports:
+      - "55432:5432"   # dev only: lets the security suite inject an audit tamper.
+                       # 55432, not 5432, so it cannot collide with a host Postgres.
+    restart: unless-stopped
+
+  # Vite dev server in a container. The browser runs on the Windows host, so
+  # VITE_API_URL must be a HOST-reachable URL (localhost:8068), not `api:8000`.
+  web:
+    image: node:22-alpine
+    working_dir: /app
+    ports:
+      - "5273:5273"
+    environment:
+      # 127.0.0.1, NOT localhost: under WSL mirrored networking Windows resolves
+      # localhost to ::1 first and IPv6 loopback does not forward into WSL, so
+      # the name fails while the IPv4 literal works. Browse to 127.0.0.1:5273.
+      - VITE_API_URL=http://127.0.0.1:8068
+      # The source is bind-mounted from the Windows drive, and inotify events do
+      # not cross that boundary -- without polling, Vite hot-reload goes dead.
+      - CHOKIDAR_USEPOLLING=1
+      - CHOKIDAR_INTERVAL=400
+    volumes:
+      - ./frontend:/app
+      # keep the container's Linux node_modules from being shadowed by the
+      # host's Windows-built tree (esbuild/rollup ship per-platform binaries)
+      - web_modules:/app/node_modules
+      # backend/certs is the single drop point for corporate root CAs (see
+      # backend/Dockerfile); alpine ships an empty extra-CA store, so npm needs
+      # them handed over explicitly via NODE_EXTRA_CA_CERTS below.
+      - ./backend/certs:/certs:ro
+    # `npm ci` on every start is cheap after the first run (volume persists) and
+    # guarantees Linux-native binaries regardless of what the host installed.
+    command: >
+      sh -c "cat /certs/*.crt > /tmp/corp-ca.pem 2>/dev/null || true;
+             [ -s /tmp/corp-ca.pem ] && export NODE_EXTRA_CA_CERTS=/tmp/corp-ca.pem;
+             [ -x node_modules/.bin/vite ] || npm ci;
+             npm run dev -- --host 0.0.0.0 --port 5273"
+    depends_on:
+      - api
+    restart: unless-stopped
+
+volumes:
+  velocity_data:
+  auth_data:
+  web_modules:

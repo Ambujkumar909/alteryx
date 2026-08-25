@@ -3,6 +3,15 @@ FROM python:3.12-slim
 WORKDIR /app
 ENV PYTHONUNBUFFERED=1 VELOCITY_DATA=/data
 
+# Corporate TLS interception (Zscaler here): drop any extra root CAs into
+# backend/certs/ and they are trusted for the rest of the build. apt itself is
+# plain HTTP so it works before this; the HTTPS steps below (packages.microsoft.com,
+# pip) do not. On a network that does not intercept TLS, certs/ holds only
+# .gitkeep and both of these lines are a no-op -- so production is unaffected.
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
+COPY certs/ /usr/local/share/ca-certificates/
+RUN update-ca-certificates
+
 # ODBC + Microsoft SQL Server driver (for pyodbc / connectorx mssql)
 # + pango/fontconfig for WeasyPrint (HTML->PDF with real SVG chart rendering)
 RUN apt-get update && apt-get install -y --no-install-recommends curl gnupg ca-certificates unixodbc unixodbc-dev \
@@ -15,7 +24,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl gnupg ca-c
 
 RUN mkdir -p /data
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# pip trusts certifi's bundle, not the system store, so aim it at the system
+# bundle refreshed above. Inline (not ENV) to keep it a build-only concern.
+RUN PIP_CERT=/etc/ssl/certs/ca-certificates.crt pip install --no-cache-dir -r requirements.txt
 
 # Barlow (SIL Open Font License) is the D'Decor report face. WeasyPrint resolves
 # fonts through fontconfig, so the family has to exist in the image for a rendered

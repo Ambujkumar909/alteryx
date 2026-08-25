@@ -5,7 +5,7 @@
    ========================================================================= */
 
 import type { Schema, Table } from './types';
-import { currentToken } from './net';
+import { currentToken, refreshToken } from './net';
 
 const BASE = (import.meta.env.VITE_API_URL as string | undefined) ?? 'http://localhost:8000';
 
@@ -120,43 +120,64 @@ export interface UploadProgress {
 export const UPLOAD_CANCELLED = 'Upload cancelled.';
 
 /** Upload with real progress events (fetch cannot report upload progress, so XHR).
- *  Optional AbortSignal cancels the transfer. */
+ *  Optional AbortSignal cancels the transfer.
+ *
+ *  Access tokens are short-lived (15 min) and XHR does not go through the
+ *  patched fetch, so this path does its own refresh-and-retry: without it a
+ *  token that lapsed while the user was picking a file fails the upload
+ *  outright, where every fetch-based call would have refreshed silently. */
 export function uploadDataset(
   file: File,
   onProgress?: (p: UploadProgress) => void,
   signal?: AbortSignal,
 ): Promise<DatasetInfo> {
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open('POST', `${BASE}/api/datasets`);
-    xhr.responseType = 'json';
-    // The fetch interceptor doesn't cover XHR — authenticate the upload
-    // explicitly: send the session cookie and the in-memory bearer token.
-    xhr.withCredentials = true;
-    const tok = currentToken();
-    if (tok) xhr.setRequestHeader('Authorization', `Bearer ${tok}`);
-    const totalMB = file.size / 1e6;
-    if (signal) signal.addEventListener('abort', () => xhr.abort(), { once: true });
-    xhr.upload.onprogress = (e) => {
-      if (!e.lengthComputable) return;
-      const pct = Math.min(99, Math.round((e.loaded / e.total) * 100));
-      onProgress?.({ stage: 'uploading', pct, sentMB: e.loaded / 1e6, totalMB });
-    };
-    // all bytes are on the server -> ingest (parse + Parquet) is what remains
-    xhr.upload.onload = () => onProgress?.({ stage: 'processing', pct: -1, sentMB: totalMB, totalMB });
-    xhr.onload = () => {
-      if (xhr.status >= 200 && xhr.status < 300) resolve(xhr.response as DatasetInfo);
-      else {
+  const attempt = (token: string | null, mayRetry: boolean): Promise<DatasetInfo> =>
+    new Promise<DatasetInfo>((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', `${BASE}/api/datasets`);
+      xhr.responseType = 'json';
+      // The fetch interceptor doesn't cover XHR — authenticate the upload
+      // explicitly: send the session cookie and the in-memory bearer token.
+      xhr.withCredentials = true;
+      if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+      const totalMB = file.size / 1e6;
+      if (signal) signal.addEventListener('abort', () => xhr.abort(), { once: true });
+      xhr.upload.onprogress = (e) => {
+        if (!e.lengthComputable) return;
+        const pct = Math.min(99, Math.round((e.loaded / e.total) * 100));
+        onProgress?.({ stage: 'uploading', pct, sentMB: e.loaded / 1e6, totalMB });
+      };
+      // all bytes are on the server -> ingest (parse + Parquet) is what remains
+      xhr.upload.onload = () => onProgress?.({ stage: 'processing', pct: -1, sentMB: totalMB, totalMB });
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve(xhr.response as DatasetInfo);
+          return;
+        }
+        if (xhr.status === 401 && mayRetry) {
+          refreshToken().then(
+            (fresh) => {
+              if (!fresh) {
+                reject(new Error('Session expired — please sign in again.'));
+                return;
+              }
+              attempt(fresh, false).then(resolve, reject);
+            },
+            () => reject(new Error('Session expired — please sign in again.')),
+          );
+          return;
+        }
         const detail = (xhr.response as { detail?: string } | null)?.detail;
         reject(new Error(detail ?? `Upload failed (${xhr.status})`));
-      }
-    };
-    xhr.onerror = () => reject(new Error('Upload failed — is the engine running?'));
-    xhr.onabort = () => reject(new Error(UPLOAD_CANCELLED));
-    const form = new FormData();
-    form.append('file', file);
-    xhr.send(form);
-  });
+      };
+      xhr.onerror = () => reject(new Error('Upload failed — is the engine running?'));
+      xhr.onabort = () => reject(new Error(UPLOAD_CANCELLED));
+      const form = new FormData();
+      form.append('file', file);
+      xhr.send(form);
+    });
+
+  return attempt(currentToken(), true);
 }
 
 export async function listDatasets(): Promise<DatasetInfo[]> {

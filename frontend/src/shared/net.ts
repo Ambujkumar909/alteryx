@@ -24,6 +24,15 @@ export function currentToken(): string | null {
   return _getToken();
 }
 
+/** Silent refresh for the XHR upload path, which bypasses the patched fetch and
+ *  so cannot use its refresh-and-retry. Mirrors that behaviour: signs the user
+ *  out when the refresh itself fails. */
+export async function refreshToken(): Promise<string | null> {
+  const fresh = await _refresh().catch(() => null);
+  if (!fresh) _onLogout();
+  return fresh;
+}
+
 export function configureAuth(opts: {
   base: string;
   getToken: () => string | null;

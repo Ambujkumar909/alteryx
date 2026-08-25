@@ -72,20 +72,6 @@ def _sweep_orphans() -> None:
             pass
     if removed:
         print(f"[velocity] startup sweep removed {removed} orphaned data files")
-# Cookies (credentials) require an explicit origin, never "*". In production the
-# SPA is same-origin behind nginx so CORS never applies; in dev the Vite server
-# is a different port, so allow localhost/127.0.0.1 on any port with credentials.
-# Extra origins can be supplied via VELOCITY_CORS_ORIGINS (comma-separated).
-_extra = [o.strip() for o in os.environ.get("VELOCITY_CORS_ORIGINS", "").split(",") if o.strip()]
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=_extra,
-    allow_origin_regex=r"https?://(localhost|127\.0\.0\.1)(:\d+)?",
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
 # --------------------------------------------------------------- security ---
 from . import security  # noqa: E402
 from fastapi.responses import JSONResponse  # noqa: E402
@@ -118,6 +104,27 @@ async def _auth_gate(request, call_next):
                 {"detail": "Password change required before continuing"},
                 status_code=403)
     return await call_next(request)
+
+
+# CORS is registered *after* _auth_gate on purpose: Starlette makes the
+# last-registered middleware the OUTERMOST one, so this ordering is what lets
+# the gate's early 401/403 JSONResponses travel back out through CORSMiddleware.
+# Register it before the gate and those responses ship without CORS headers --
+# the browser then blocks them and XHR surfaces a bare network error ("is the
+# engine running?") instead of the real auth failure. Do not reorder.
+# Cookies (credentials) require an explicit origin, never "*". In production the
+# SPA is same-origin behind nginx so CORS never applies; in dev the Vite server
+# is a different port, so allow localhost/127.0.0.1 on any port with credentials.
+# Extra origins can be supplied via VELOCITY_CORS_ORIGINS (comma-separated).
+_extra = [o.strip() for o in os.environ.get("VELOCITY_CORS_ORIGINS", "").split(",") if o.strip()]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_extra,
+    allow_origin_regex=r"https?://(localhost|127\.0\.0\.1)(:\d+)?",
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 def _user(request) -> dict:

@@ -16,7 +16,9 @@
 /* ---------------------------- node card ---------------------------- */
 .v-node {
   position: relative;
-  width: 176px;
+  /* 192, not 176: the type below stepped up a size and the old width
+     truncated node names that used to fit. */
+  width: 192px;
   padding: 10px 12px 11px;
   border-radius: var(--r-lg);
   background:
@@ -80,8 +82,8 @@
   flex-shrink: 0;
 }
 .v-node-title {
-  font-size: var(--fs-12);
-  font-weight: 600;
+  font-size: var(--fs-13);
+  font-weight: 650;
   color: var(--v-text);
   white-space: nowrap;
   overflow: hidden;
@@ -93,14 +95,17 @@
   min-height: 16px;
 }
 .v-node-sub {
-  font-size: var(--fs-11);
-  color: var(--v-text-muted);
+  /* was fs-11 in --v-text-muted: ~3:1 on the light card and effectively
+     unreadable at 11px. --v-text-dim resolves darker in light and brighter
+     in dark, so this is a contrast step in both themes, not a hardcode. */
+  font-size: var(--fs-12);
+  color: var(--v-text-dim);
   font-family: var(--font-mono);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   display: block;
-  max-width: 148px;
+  max-width: 164px;
 }
 .v-node-metrics {
   display: flex;
@@ -108,7 +113,7 @@
   gap: 10px;
 }
 .v-metric {
-  font-size: var(--fs-11);
+  font-size: var(--fs-12);
   color: var(--v-text-dim);
   display: inline-flex;
   align-items: center;
@@ -119,7 +124,7 @@
   font-weight: 600;
 }
 .v-metric.dim {
-  color: var(--v-text-muted);
+  color: var(--v-text-dim);
 }
 .v-metric.err {
   color: var(--v-err);
@@ -197,9 +202,9 @@
   box-shadow: 0 0 0 4px var(--v-brand-glow);
 }
 .v-port-label {
-  font-size: 9px;
-  font-weight: 600;
-  color: var(--v-text-muted);
+  font-size: var(--fs-10);
+  font-weight: 650;
+  color: var(--v-text-dim);
   text-transform: uppercase;
   letter-spacing: 0.3px;
   pointer-events: none;
@@ -221,9 +226,9 @@
   border-radius: var(--r-md);
   background: color-mix(in srgb, var(--v-warn) 10%, var(--v-bg-elevated));
   border: 1px dashed color-mix(in srgb, var(--v-warn) 45%, var(--v-line));
-  color: var(--v-text-dim);
-  font-size: var(--fs-12);
-  line-height: 1.4;
+  color: var(--v-text);
+  font-size: var(--fs-13);
+  line-height: 1.45;
 }
 .v-node-comment svg {
   color: var(--v-warn);

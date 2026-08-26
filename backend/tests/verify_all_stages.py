@@ -266,8 +266,10 @@ def main() -> int:
 
     # -------------------------------------------------- stage: formula 163 ---
     r163 = run('163')
-    PREFIX = ("C:\\Users\\chandrakant.kamble\\OneDrive - D'DECOR HOME FABRICS PVT LTD"
-              "\\Chanrkant\\15th Apr.26-Retailer Performa\\Output\\")
+    # Designer built these paths under the author's OneDrive. The importer keeps only
+    # the file NAME (Velocity delivers reports as browser downloads / attachments),
+    # so the folder prefix is gone and the constant is just 'Out.pdf'.
+    PREFIX = ""
     bad = 0
     for r in r163['rows']:
         op = r.get('Output Path')

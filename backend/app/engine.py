@@ -204,6 +204,11 @@ class Compiler:
         # sum of its nodes instead of recompiling every prefix.
         self.overrides = overrides or {}
         self._stack: set[tuple[str, str]] = set()
+        # Compiled SQL per (node, anchor). Real workflows are diamonds — the same
+        # upstream chain is reached through several joins — and without this every
+        # reach recompiled (and re-probed) the whole prefix. Compilation is a pure
+        # function of the workflow, so the first result is the only one needed.
+        self._memo: dict[tuple[str, str], str] = {}
 
     def inputs(self, node_id: str, anchor: str) -> list[tuple[str, str]]:
         out = []
@@ -275,10 +280,14 @@ class Compiler:
                 parts.append(f"j{i}.{q(c)} AS {q(name)}")
         # Alteryx's own output vocabulary: Input_#N_<field>. The imported
         # workflows reference these names in later joins, uniques and filters, so
-        # emit them as aliases alongside the friendly names above.
+        # emit them as aliases alongside the friendly names above. A column that
+        # is ALREADY Input_#N_-prefixed (it came from an upstream join) is carried
+        # forward verbatim by the friendly pass, so re-prefixing it here would only
+        # manufacture Input_#1_Input_#2_<field> junk that compounds at every
+        # downstream join -- skip it.
         for i, cols in enumerate(schemas):
             for c in cols:
-                if c == "__rn":
+                if c == "__rn" or re.match(r"^Input_#\d+_", c):
                     continue
                 alias = f"Input_#{i + 1}_{c}"
                 if alias.lower() in seen:
@@ -294,13 +303,17 @@ class Compiler:
         key = (node_id, anchor)
         if key in self.overrides:
             return self.overrides[key]
+        if key in self._memo:
+            return self._memo[key]
         if key in self._stack:
             raise CompileError("Cycle detected")
         self._stack.add(key)
         try:
-            return self._dispatch(node_id, anchor)
+            sql = self._dispatch(node_id, anchor)
         finally:
             self._stack.discard(key)
+        self._memo[key] = sql
+        return sql
 
     def _dispatch(self, node_id: str, anchor: str) -> str:
         node = self.nodes.get(node_id)
@@ -402,6 +415,16 @@ class Compiler:
             formulas = cfg.get("formulas")
             if formulas is None:
                 formulas = [{"target": cfg.get("target", "NewField"), "type": cfg.get("type", "auto"), "expression": cfg.get("expression", "NULL")}]
+            # Probe the INPUT schema once and track the column set in Python as
+            # each expression lands. Probing after every expression re-planned the
+            # whole upstream chain per row of the tool (45 probes for the Performa
+            # formula alone) and was most of a preview's latency.
+            present: "dict[str, str] | None" = None
+            if self.probe is not None:
+                try:
+                    present = {m["name"].lower(): m["name"] for m in self.probe(sql)}
+                except Exception:  # noqa: BLE001 - probe unavailable, fall back to append
+                    present = None
             for fd in formulas:
                 if not fd.get("expression"):
                     continue
@@ -415,17 +438,13 @@ class Compiler:
                 # second column of the same name (which SELECT *, .. silently does and
                 # which then resolves to the ORIGINAL value downstream). Alteryx's
                 # Formula tool overwrites and keeps the field's position -> * REPLACE.
-                existing = None
-                if self.probe is not None:
-                    try:
-                        existing = next((m["name"] for m in self.probe(sql)
-                                         if m["name"].lower() == target.lower()), None)
-                    except Exception:  # noqa: BLE001 - probe unavailable, fall back to append
-                        existing = None
+                existing = present.get(target.lower()) if present is not None else None
                 if existing is not None:
                     sql = f"SELECT * REPLACE (({expr}) AS {q(existing)}) FROM ({sql})"
                 else:
                     sql = f"SELECT *, ({expr}) AS {q(target)} FROM ({sql})"
+                    if present is not None:
+                        present[target.lower()] = target
             return sql
 
         if tool == "velocity.sort":

@@ -406,19 +406,54 @@ def _cfg_filter(c: ET.Element) -> tuple[dict, list[str]]:
             "op": op, "value": _txt(simple.find("./Operands/Operand"))}, issues
 
 
+# A quoted Windows / UNC path inside an expression: "C:\Users\...\Output\" or
+# "\\server\share\...". Designer workflows build output file names this way.
+_PATH_LIT = re.compile(r'"((?:[A-Za-z]:\\|\\\\)[^"]*)"')
+
+
+def _strip_path_literal(expr: str) -> tuple[str, list[str]]:
+    """Rewrite machine-path literals to the file NAME they end in.
+
+    Velocity runs in the browser: there is no C:\\ to write to, and reports and
+    attachments are delivered by file name (download / e-mail attachment). A
+    literal that is only a folder prefix ("...\\Output\\" + [FileName] + ".pdf")
+    becomes "" so the concatenation yields the bare name; a literal that ends in a
+    file keeps just that file name. The originals are returned for the panel."""
+    removed: list[str] = []
+
+    def _sub(m: "re.Match[str]") -> str:
+        lit = m.group(1)
+        removed.append(lit)
+        tail = lit.rstrip("\\").split("\\")[-1]
+        keep = "" if lit.endswith("\\") else tail
+        return '"' + keep.replace('"', '""') + '"'
+
+    return _PATH_LIT.sub(_sub, expr), removed
+
+
 def _cfg_formula(c: ET.Element) -> dict:
     out = []
+    notes: list[str] = []
     for f in c.findall("./FormulaFields/FormulaField"):
+        expr, removed = _strip_path_literal((f.get("expression") or "").replace("\\n", "\n"))
+        target = f.get("field") or "NewField"
+        notes += [f"[{target}] used the machine path {p!r}; Velocity keeps only the file name — "
+                  f"outputs download in the browser." for p in removed]
         out.append({
-            "target": f.get("field") or "NewField",
-            "expression": (f.get("expression") or "").replace("\\n", "\n"),
+            "target": target,
+            "expression": expr,
             "type": f.get("type") or "auto",
             "enabled": (f.get("enabled", "true").lower() != "false"),
         })
     if not out:  # single-formula (older) layout
+        expr, removed = _strip_path_literal(_txt(c.find("Expression")))
+        notes += [f"used the machine path {p!r}; only the file name is kept." for p in removed]
         out.append({"target": _txt(c.find("FormulaField")) or "NewField",
-                    "expression": _txt(c.find("Expression")), "type": "auto", "enabled": True})
-    return {"formulas": out}
+                    "expression": expr, "type": "auto", "enabled": True})
+    cfg: dict[str, Any] = {"formulas": out}
+    if notes:
+        cfg["importNotes"] = notes
+    return cfg
 
 
 def _cfg_findreplace(c: ET.Element) -> dict:
@@ -776,6 +811,15 @@ def _cfg_render(c: ET.Element) -> dict:
     fm = _txt(c.find("FilenameModifier"))
     if fm:
         cfg["filenameMode"] = fm
+    # Designer wrote to a path on the author's machine. In the browser the report
+    # is a download, so keep the file NAME as the download name and remember the
+    # original path for the panel.
+    out_file = _txt(c.find("OutputFile"))
+    if out_file:
+        cfg["outputName"] = out_file.rstrip("\\/").split("\\")[-1].split("/")[-1]
+        cfg["originalPath"] = out_file
+        cfg["importNotes"] = [f"Designer saved this report to {out_file!r}. Velocity downloads it "
+                              f"in the browser as {cfg['outputName']!r} (one file per group in a zip)."]
     return cfg
 
 
@@ -1106,7 +1150,18 @@ def _build_config(tool: str, short: str, plugin: str, c: ET.Element, nid: str,
                                "sheet": cfg.get("sheet", "")})
         elif tool == "velocity.output":
             f = c.find("File")
-            cfg = {"path": _txt(f), "format": "xlsx" if ".xls" in _txt(f).lower() else "csv"}
+            full = _txt(f)
+            path, sheet = (full.split("|||", 1) + [""])[:2] if "|||" in full else (full, "")
+            # The browser cannot write to the author's C:\ — the output is a download
+            # named after the file Designer wrote; the original path is kept for the panel.
+            cfg = {"path": path.rstrip("\\/").split("\\")[-1].split("/")[-1],
+                   "format": "xlsx" if ".xls" in path.lower() else "csv"}
+            if sheet.strip("`$ "):
+                cfg["sheet"] = sheet.strip("`$ ")
+            if path:
+                cfg["originalPath"] = full
+                cfg["importNotes"] = [f"Designer wrote this file to {path!r}. Velocity downloads it in "
+                                      f"the browser as {cfg['path']!r}."]
         elif tool == "velocity.select":
             cfg = _cfg_select(c)
         elif tool == "velocity.filter":

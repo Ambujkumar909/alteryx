@@ -216,7 +216,16 @@ def data_nodes(node_id: str, workflow: dict) -> list[tuple[str, str]]:
         tool = nodes[nid].get("toolId", "")
         ins = [(e["source"], e["sourceAnchor"]) for e in edges
                if e["target"] == nid and e["targetAnchor"] == "input"]
-        if tool in ("velocity.table", "velocity.chart", "velocity.textbox"):
+        if tool == "velocity.render":
+            # Alteryx groups a Render into separate reports on a field of the
+            # INCOMING stream (e.g. Input_#2_FileName), not on the composed
+            # snippet fields. Expose that stream directly so group discovery and
+            # mail-merge context find it, then still descend for snippet sources.
+            for s, a in ins:
+                if (s, a) not in out:
+                    out.append((s, a))
+                walk(s, depth + 1)
+        elif tool in ("velocity.table", "velocity.chart", "velocity.textbox"):
             for s, _a in ins:
                 real = first_data_node(s, nodes, edges)
                 if real and (real, "output") not in out:
@@ -720,8 +729,7 @@ def build_snippet(node_id: str, workflow: dict, exec_sql: ExecFn, depth: int = 0
         for i, r in fx:
             r["id"] = i
 
-        def fetch(nid: str, limit: int):
-            cols, rws = exec_sql(nid, "output", limit)
+        def with_rules(cols: list, rws: list) -> tuple:
             if fx and rws:
                 from .vel import vel_to_sql, VelError
                 for i, r in fx:
@@ -734,6 +742,10 @@ def build_snippet(node_id: str, workflow: dict, exec_sql: ExecFn, depth: int = 0
                         row[f"__rule_{i}"] = v
             return cols, rws
 
+        def fetch(nid: str, limit: int):
+            cols, rws = exec_sql(nid, "output", limit)
+            return with_rules(cols, rws)
+
         gby = (cfg.get("groupBy") or "").strip()
         if gby:
             probe_cols, _ = fetch(srcs[0], 1)
@@ -742,8 +754,26 @@ def build_snippet(node_id: str, workflow: dict, exec_sql: ExecFn, depth: int = 0
                 # chain may not. One table beats no table.
                 gby = ""
         if gby:
-            # Alteryx Table 'Group By': one table per group value, headed by it
-            cols, rows = fetch(srcs[0], 100_000)
+            # Alteryx Table 'Group By': one table per group value, headed by it.
+            # Rendering per group (Render 'separate reports'): Alteryx's join chain
+            # paired each customer's table with that customer's record, so read only
+            # the rows whose group key appears on THIS document's records — in SQL
+            # when the exec layer offers it, else fetch and filter here.
+            linked = getattr(exec_sql, "linked_rows", None)
+            got = linked(srcs[0], "output", 100_000, gby) if linked else None
+            if got is not None:
+                cols, rows = with_rules(*got)
+                if not rows:
+                    return ""            # no table for this record (an outer join's blank)
+            else:
+                cols, rows = fetch(srcs[0], 100_000)
+                link = getattr(exec_sql, "link_values", None)
+                keys = link(gby) if link else None
+                if keys is not None:
+                    lk = exec_sql.link_key  # type: ignore[attr-defined]
+                    rows = [r for r in rows if r.get(gby) not in (None, "") and lk(r.get(gby)) in keys]
+                    if not rows:
+                        return ""
 
             groups: dict[str, list[dict]] = {}
             for r in rows:

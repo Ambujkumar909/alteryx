@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import time
 import shutil
 import uuid
@@ -195,18 +196,63 @@ def register_views(c: duckdb.DuckDBPyConnection, ids: "set[str] | None" = None) 
         c.execute(f"CREATE OR REPLACE VIEW ds_{dsid} AS SELECT * FROM read_parquet('{p}')")
 
 
+# Schema probes that survive the request. A probe's answer depends only on the SQL
+# text and the parquet files it reads, so the key carries each dataset's mtime —
+# re-uploading a file invalidates it. Only SQL whose every base table is a ds_
+# dataset view qualifies: TEMP views (Make Group, In-DB, predictive) keep their
+# name while their contents change, so those probes stay per-request.
+_PROBE_CACHE: dict = {}
+_BASE_REF = re.compile(r'\b(?:FROM|JOIN)\s+("?)([A-Za-z_][\w]*)\1', re.IGNORECASE)
+
+
+def _probe_global_key(sql: str, stats: bool) -> "tuple | None":
+    ids: list[tuple[str, float]] = []
+    for _q, name in _BASE_REF.findall(sql):
+        if not name.startswith("ds_"):
+            return None
+        meta = CATALOG.get(name[3:])
+        if not meta:
+            return None
+        try:
+            ids.append((name, os.path.getmtime(meta["parquet"])))
+        except OSError:
+            return None
+    return (sql, stats, tuple(sorted(set(ids))))
+
+
 def _make_probe(c: duckdb.DuckDBPyConnection):
     """Schema probe for the compiler (Data Cleansing type-awareness): LIMIT-0 for
     column names/types; stats=True adds per-column non-null counts (one scan).
     probe.fetchrow(sql) runs an arbitrary aggregate and returns its single row —
     used by tools whose SQL depends on data VALUES (Auto Field)."""
+    # Memoised per SQL text: a LIMIT-0 probe still PLANS the whole inlined chain,
+    # and one compile of a real workflow asked for the same schema hundreds of
+    # times (309 probes, 10 of the 11 seconds, for one Performa node).
+    memo: dict[tuple[str, bool], list[dict]] = {}
+
     def probe(sql: str, stats: bool = False) -> list[dict]:
+        key = (sql, stats)
+        hit = memo.get(key)
+        if hit is not None:
+            return [dict(m) for m in hit]
+        gkey = _probe_global_key(sql, stats)
+        if gkey is not None:
+            hit = _PROBE_CACHE.get(gkey)
+            if hit is not None:
+                memo[key] = hit
+                return [dict(m) for m in hit]
         arr = c.execute(f"SELECT * FROM ({sql}) _pb LIMIT 0").arrow()
         meta = [{"name": f.name, "type": _simple_type(str(f.type))} for f in arr.schema]
         if stats and meta:
             counts = c.execute(f"SELECT count(COLUMNS(*)) FROM ({sql}) _pb").fetchone()
             for m, v in zip(meta, counts):
                 m["nonnull"] = v
+        frozen = [dict(m) for m in meta]
+        memo[key] = frozen
+        if gkey is not None:
+            if len(_PROBE_CACHE) > 20_000:
+                _PROBE_CACHE.clear()
+            _PROBE_CACHE[gkey] = frozen
         return meta
     probe.fetchrow = lambda sql: c.execute(sql).fetchone()  # type: ignore[attr-defined]
     return probe
@@ -1717,8 +1763,16 @@ def run(req: RunRequest, request: Request) -> dict[str, Any]:
         c.close()
         raise HTTPException(400, str(e)) from e
     try:
-        total = c.execute(f"SELECT count(*) FROM ({sql}) _q").fetchone()[0]
-        arr = c.execute(f"SELECT * FROM ({sql}) _q LIMIT {int(req.limit)} OFFSET {int(req.offset)}").arrow()
+        # One pass: the window count rides along with the page instead of a second
+        # full plan+scan of the chain (the count alone was ~40% of a preview).
+        arr = c.execute(
+            f"SELECT *, count(*) OVER () AS __vtotal FROM ({sql}) _q "
+            f"LIMIT {int(req.limit)} OFFSET {int(req.offset)}").arrow()
+        if arr.num_rows:
+            total = int(arr.column("__vtotal")[0].as_py())
+        else:   # page past the end (or empty result): count directly
+            total = c.execute(f"SELECT count(*) FROM ({sql}) _q").fetchone()[0]
+        arr = arr.drop(["__vtotal"])
     except Exception as e:  # noqa: BLE001
         c.close()
         raise HTTPException(400, f"Query error: {e}\nSQL: {sql}") from e
@@ -1947,6 +2001,7 @@ class RenderRequest(BaseModel):
     title: str = ""
     groupBy: str = ""      # field -> one document per group (Alteryx 'separate reports')
     format: str = "json"   # json | zip | pdf  (grouped pdf -> zip of PDFs)
+    limitDocs: int = 0     # grouped: build only the first N documents (preview); 0 = all
 
 
 def nodes_of(workflow: dict) -> dict:
@@ -1965,14 +2020,21 @@ def _group_scoped(workflow: dict, gfield: str, gval: "str | None") -> dict:
     edges = [dict(e) for e in workflow.get("edges", [])]
     lit = "NULL" if gval is None else '"' + str(gval).replace('"', '""') + '"'
     op = "IsNull" if gval is None else "="
+    # A group field is often a post-join alias (Input_#2_FileName). Raw sources
+    # only carry the BASE column (FileName), so gate on that -- every branch of a
+    # per-record report descends from the same source rows, so filtering the base
+    # field there scopes the whole chain to the group. Plain (non-alias) fields
+    # strip to themselves.
+    import re as _re
+    base_field = _re.sub(r"^Input_#\d+_", "", gfield)
     added = 0
     for n in list(nodes):
         if n.get("toolId") not in ("velocity.input", "velocity.dbinput", "velocity.directory",
                                    "velocity.s3input", "velocity.restinput", "velocity.deltaread"):
             continue
         gate = f"__grp_{n['id']}"
-        expr = (f'ISNULL([{gfield}])' if gval is None
-                else f'[{gfield}] = {lit}')
+        expr = (f'ISNULL([{base_field}])' if gval is None
+                else f'[{base_field}] = {lit}')
         nodes.append({"id": gate, "toolId": "velocity.filter",
                       "config": {"mode": "expression", "expression": expr}})
         for e in edges:
@@ -1990,23 +2052,96 @@ def _group_scoped(workflow: dict, gfield: str, gval: "str | None") -> dict:
 
 
 def _report_exec(c: duckdb.DuckDBPyConnection, workflow: dict,
-                 gfield: "str | None" = None, gval: "str | None" = None):
+                 gfield: "str | None" = None, gval: "str | None" = None,
+                 cache: "dict | None" = None, store: "dict | None" = None,
+                 stream: "tuple | None" = None):
     """exec_sql closure for the report builder: compile a node and fetch rows.
     With (gfield, gval) every fetch is filtered to that group — the mechanism
     behind Alteryx's 'Group Data Into Separate Reports' — applied only when the
-    node actually exposes the column."""
+    node actually exposes the column.
+
+    `cache` (shared across every group of one render) memoises the base compile
+    and column probe per (nid, anchor): the compiled SQL is identical for every
+    group — only the WHERE literal differs — so grouping recompiles the chain once,
+    not once per dealer."""
     scoped = _group_scoped(workflow, gfield, gval) if gfield else workflow
+    # The group field is often a post-join alias (Input_#2_FileName); its base
+    # column (FileName) is what survives on most branches, so scope on whichever
+    # form a node actually exposes.
+    base_gfield = re.sub(r"^Input_#\d+_", "", gfield) if gfield else gfield
+    # The report builder re-requests the same data node many times while composing
+    # one document (once per snippet field / table it feeds). The rows are identical
+    # across those calls, so memoise the fetched result for this group's lifetime.
+    _resmemo: dict = {}
+
+    def _partition(ck: tuple, sql: str, cols0: list) -> tuple:
+        """store[ck] = (temp table, group column) for a node that exposes the group
+        field (either form); (None, None) when it does not. The node runs ONCE into
+        the table; every group then reads its own rows with a millisecond lookup."""
+        assert store is not None
+        fcol = gfield if gfield in cols0 else (base_gfield if base_gfield in cols0 else None)
+        return _mat_table(c, store, ck, sql, fcol)
+
+    def _gwhere(fcol: str) -> tuple:
+        qf = '"' + fcol.replace('"', '""') + '"'
+        if gval is None:
+            return f"{qf} IS NULL", []
+        return f"CAST({qf} AS VARCHAR) = ?", [str(gval)]
+
+    def _compiled(nid: str, anchor: str) -> tuple:
+        """(sql, output columns) for a node — compiled once per request via `cache`."""
+        ck = (nid, anchor)
+        if cache is not None and ck in cache:
+            return cache[ck]
+        resolve = lambda s: view_name(s.replace("upload:", ""))     # noqa: E731
+        probe = _make_probe(c)
+        sql = compile_workflow(workflow, nid, anchor, resolve, probe=probe)
+        try:
+            cols0 = [m["name"] for m in probe(sql)]
+        except Exception:  # noqa: BLE001
+            cols0 = []
+        if cache is not None:
+            cache[ck] = (sql, cols0)
+        return sql, cols0
 
     def exec_sql(nid: str, anchor: str, limit: int):
+        rk = (nid, anchor, int(limit))
+        if rk in _resmemo:
+            return _resmemo[rk]
         resolve = lambda s: view_name(s.replace("upload:", ""))     # noqa: E731
-        sql = compile_workflow(workflow, nid, anchor, resolve, probe=_make_probe(c))
+        ck = (nid, anchor)
+        sql, cols0 = _compiled(nid, anchor)
+        if gfield and store is not None:
+            # Grouped render: run each data node ONCE over every record and
+            # partition the rows by the group key in memory. Alteryx's per-record
+            # model does exactly this; re-executing the chain per group made a
+            # 700-dealer letter run cost 700x the data work.
+            tbl, fcol = _partition(ck, sql, cols0)
+            if tbl is not None:
+                where, params = _gwhere(fcol)
+                q_sql, q_par = f'SELECT * FROM "{tbl}" WHERE {where} LIMIT {int(limit)}', params
+            else:
+                # No form of the group field on this node. Its per-customer pairing
+                # is done by the snippet that reads it (a Table's Group By key is
+                # linked to the group's record — see link_values), so serve the
+                # rows unfiltered from a one-time materialisation. Recompiling a
+                # source-gated copy of the workflow per group here cost ~0.5s a
+                # document and could not bind when the field is derived mid-chain.
+                ptbl = "_rq_" + re.sub(r"\W", "_", f"{nid}_{anchor}")
+                if ("plain", ck) not in store:
+                    c.execute(f'CREATE OR REPLACE TEMP TABLE "{ptbl}" AS ({sql})')
+                    store[("plain", ck)] = ptbl
+                q_sql, q_par = f'SELECT * FROM "{ptbl}" LIMIT {int(limit)}', []
+            arr = c.execute(q_sql, q_par).arrow()
+            cols = [f.name for f in arr.schema]
+            data = {f.name: arr.column(i).to_pylist() for i, f in enumerate(arr.schema)}
+            rows = [{k: _jsonable(data[k][r]) for k in cols} for r in range(arr.num_rows)]
+            _resmemo[rk] = (cols, rows)
+            return cols, rows
         if gfield:
-            try:
-                cols0 = [f.name for f in c.execute(f"SELECT * FROM ({sql}) _g LIMIT 0").arrow().schema]
-            except Exception:  # noqa: BLE001
-                cols0 = []
-            if gfield in cols0:
-                qf = '"' + gfield.replace('"', '""') + '"'
+            filt = gfield if gfield in cols0 else (base_gfield if base_gfield in cols0 else None)
+            if filt:
+                qf = '"' + filt.replace('"', '""') + '"'
                 if gval is None:
                     sql = f"SELECT * FROM ({sql}) _g WHERE {qf} IS NULL"
                 else:
@@ -2016,39 +2151,148 @@ def _report_exec(c: duckdb.DuckDBPyConnection, workflow: dict,
                 # The group column did not survive this branch — an Arrange that
                 # keeps no key fields drops it. Recompile against a copy of the
                 # workflow whose SOURCES are gated, so the whole chain is scoped.
+                # Only adopt it if it actually binds (the base field may be derived
+                # mid-chain and absent at the raw source); otherwise this node is
+                # shared/reference data that is identical for every group — leave it.
                 try:
-                    sql = compile_workflow(scoped, nid, anchor, resolve, probe=_make_probe(c))
-                except (CompileError, VelError):
+                    cand = compile_workflow(scoped, nid, anchor, resolve, probe=_make_probe(c))
+                    c.execute(f"SELECT * FROM ({cand}) _bind LIMIT 0")
+                    sql = cand
+                except Exception:  # noqa: BLE001
                     pass                    # branch cannot be scoped; leave as-is
         arr = c.execute(f"SELECT * FROM ({sql}) _q LIMIT {int(limit)}").arrow()
         cols = [f.name for f in arr.schema]
         data = {f.name: arr.column(i).to_pylist() for i, f in enumerate(arr.schema)}
         rows = [{k: _jsonable(data[k][r]) for k in cols} for r in range(arr.num_rows)]
+        _resmemo[rk] = (cols, rows)
         return cols, rows
 
+    def link_values(col: str) -> "set | None":
+        """Values of `col` on THIS group's records of the Render tool's incoming
+        stream (matching the bare name or its Input_#N_ alias). A Table tool with
+        'Group By Cust ID' produced one table per customer in Alteryx, and the join
+        chain paired each with the dealer's record; this is that pairing — the
+        dealer's letter gets the table for the dealer's Cust ID, not every
+        customer's rows. None when not rendering per group."""
+        if not gfield or store is None or stream is None:
+            return None
+        sn, sa = stream
+        try:
+            s_sql, cols_s = _compiled(sn, sa)
+            tbl, fcol = _partition((sn, sa), s_sql, cols_s)   # materialised once; no wide fetch
+        except Exception:  # noqa: BLE001
+            return None
+        if tbl is None:
+            return None
+        names = [n for n in cols_s if n == col or re.fullmatch(rf"Input_#\d+_{re.escape(col)}", n)]
+        if not names:
+            return None
+        where, params = _gwhere(fcol)
+        out: set = set()
+        for n in names:
+            qn = '"' + n.replace('"', '""') + '"'
+            for (v,) in c.execute(f'SELECT DISTINCT {qn} FROM "{tbl}" WHERE {where} AND {qn} IS NOT NULL', params).fetchall():
+                if str(v).strip() != "":
+                    out.add(_linkkey(v))
+        return out
+
+    def linked_rows(nid: str, anchor: str, limit: int, col: str):
+        """Rows of a snippet's data node whose `col` pairs with THIS group's record
+        (see link_values), filtered in SQL against the node's one-time temp table —
+        a 33k-row category table costs one indexed lookup per document instead of a
+        full fetch + Python filter. None when not rendering per group or when the
+        stream carries no form of `col`, so the caller falls back to exec_sql."""
+        keys = link_values(col)
+        if keys is None:
+            return None
+        rk = ("linked", nid, anchor, int(limit), col, tuple(sorted(keys)))
+        if rk in _resmemo:
+            return _resmemo[rk]
+        sql, cols0 = _compiled(nid, anchor)
+        if col not in cols0:
+            return None
+        ck = (nid, anchor)
+        tbl, fcol = _partition(ck, sql, cols0)
+        if tbl is None:
+            tbl = "_rq_" + re.sub(r"\W", "_", f"{nid}_{anchor}")
+            if ("plain", ck) not in store:
+                c.execute(f'CREATE OR REPLACE TEMP TABLE "{tbl}" AS ({sql})')
+                store[("plain", ck)] = tbl
+            gwhere, gpar = "TRUE", []
+        else:
+            gwhere, gpar = _gwhere(fcol)
+        qc = '"' + col.replace('"', '""') + '"'
+        nums, strs = [], []
+        for k in keys:
+            try:
+                nums.append(float(k))
+            except ValueError:
+                strs.append(k)
+        preds, params = [], list(gpar)
+        if nums:
+            preds.append(f"TRY_CAST({qc} AS DOUBLE) IN ({', '.join('?' * len(nums))})")
+            params += nums
+        if strs:
+            preds.append(f"lower(trim(CAST({qc} AS VARCHAR))) IN ({', '.join('?' * len(strs))})")
+            params += strs
+        if not preds:
+            return (cols0, [])
+        arr = c.execute(f'SELECT * FROM "{tbl}" WHERE {gwhere} AND ({" OR ".join(preds)}) '
+                        f'LIMIT {int(limit)}', params).arrow()
+        cols = [f.name for f in arr.schema]
+        data = {f.name: arr.column(i).to_pylist() for i, f in enumerate(arr.schema)}
+        rows = [{k: _jsonable(data[k][r]) for k in cols} for r in range(arr.num_rows)]
+        _resmemo[rk] = (cols, rows)
+        return cols, rows
+
+    exec_sql.link_values = link_values  # type: ignore[attr-defined]
+    exec_sql.linked_rows = linked_rows  # type: ignore[attr-defined]
+    exec_sql.link_key = _linkkey        # type: ignore[attr-defined]
+
     # A Layout in 'All Records Combined' mode needs the unscoped stream; hand it a
-    # sibling closure rather than threading a flag through every caller.
-    exec_sql.unscoped = _report_exec(c, workflow) if gfield else exec_sql  # type: ignore[attr-defined]
+    # sibling closure rather than threading a flag through every caller. The base
+    # compile is group-independent, so the sibling shares the same cache.
+    exec_sql.unscoped = _report_exec(c, workflow, cache=cache) if gfield else exec_sql  # type: ignore[attr-defined]
     return exec_sql
 
 
 def _report_groups(c: duckdb.DuckDBPyConnection, workflow: dict, node_id: str,
-                   gfield: str, cap: int = 500) -> list:
-    """Distinct group values across every data-bearing node in the report chain."""
+                   gfield: str, cap: int = 500,
+                   cache: "dict | None" = None, store: "dict | None" = None) -> list:
+    """Distinct group values of the report's record stream.
+
+    `cache`/`store` are the same dicts the per-group renders use, so the stream is
+    compiled once and materialised once for the whole request — group discovery
+    and every document then read the same temp table."""
     from . import report
     qf = '"' + gfield.replace('"', '""') + '"'
     vals: list = []
     seen: set = set()
     found_col = False
+    probe = _make_probe(c)
+    # data_nodes lists the Render tool's own incoming stream first: that is the
+    # record set Alteryx splits into reports, so the FIRST node that exposes the
+    # column defines the groups. Unioning every other data node's values as well
+    # only added groups that never reach the render (and their compile cost).
     for nid, anchor in report.data_nodes(node_id, workflow):
         try:
-            sql = compile_workflow(workflow, nid, anchor, lambda s: view_name(s.replace("upload:", "")), probe=_make_probe(c))
-            cols0 = [f.name for f in c.execute(f"SELECT * FROM ({sql}) _g LIMIT 0").arrow().schema]
+            ck = (nid, anchor)
+            if cache is not None and ck in cache:
+                sql, cols0 = cache[ck]
+            else:
+                sql = compile_workflow(workflow, nid, anchor, lambda s: view_name(s.replace("upload:", "")), probe=probe)
+                cols0 = [m["name"] for m in probe(sql)]
+                if cache is not None:
+                    cache[ck] = (sql, cols0)
             if gfield not in cols0:
                 continue
             found_col = True
+            src = f"({sql}) _g"
+            if store is not None:
+                tbl, _f = _mat_table(c, store, ck, sql, gfield)
+                src = f'"{tbl}"'
             rows = c.execute(
-                f"SELECT DISTINCT CAST({qf} AS VARCHAR) AS v FROM ({sql}) _g ORDER BY 1 NULLS LAST LIMIT {cap + 1}"
+                f"SELECT DISTINCT CAST({qf} AS VARCHAR) AS v FROM {src} ORDER BY 1 NULLS LAST LIMIT {cap + 1}"
             ).fetchall()
         except (CompileError, VelError):
             continue
@@ -2057,6 +2301,7 @@ def _report_groups(c: duckdb.DuckDBPyConnection, workflow: dict, node_id: str,
             if key not in seen:
                 seen.add(key)
                 vals.append(v)
+        break
     if not found_col:
         raise HTTPException(400, f"No data in this report exposes the group column '{gfield}'.")
     if len(vals) > cap:
@@ -2065,11 +2310,12 @@ def _report_groups(c: duckdb.DuckDBPyConnection, workflow: dict, node_id: str,
 
 
 def _group_context(c: duckdb.DuckDBPyConnection, workflow: dict, node_id: str,
-                   gfield: str, gval: "str | None") -> dict:
+                   gfield: str, gval: "str | None",
+                   cache: "dict | None" = None, store: "dict | None" = None) -> dict:
     """First record of the group from the first data node that carries the group
     column — the substitution context for subject lines and To addresses."""
     from . import report
-    ex = _report_exec(c, workflow, gfield, gval)
+    ex = _report_exec(c, workflow, gfield, gval, cache=cache, store=store)
     for nid, anchor in report.data_nodes(node_id, workflow):
         try:
             cols, rows = ex(nid, anchor, 1)
@@ -2078,6 +2324,36 @@ def _group_context(c: duckdb.DuckDBPyConnection, workflow: dict, node_id: str,
         if rows and gfield in cols:
             return rows[0]
     return {}
+
+
+def _mat_table(c: duckdb.DuckDBPyConnection, store: dict, ck: tuple, sql: str,
+               fcol: "str | None") -> tuple:
+    """Materialise one report data node as a TEMP TABLE on this request's
+    connection, once. store[ck] = (table name, group column) — or (None, None)
+    when the node carries no form of the group field and so cannot be split."""
+    ent = store.get(ck)
+    if ent is not None:
+        return ent
+    if fcol is None:
+        ent = (None, None)
+    else:
+        tbl = "_rp_" + re.sub(r"\W", "_", f"{ck[0]}_{ck[1]}")
+        c.execute(f'CREATE OR REPLACE TEMP TABLE "{tbl}" AS ({sql})')
+        ent = (tbl, fcol)
+    store[ck] = ent
+    return ent
+
+
+def _linkkey(v: Any) -> str:
+    """Join-key normaliser for pairing snippet rows with a group's record: a Cust ID
+    arrives as 101643 from one branch and 101643.0 from another (Excel floats), so
+    numbers compare as numbers and everything else as trimmed text."""
+    s = str(v).strip()
+    try:
+        f = float(s.replace(",", ""))
+        return repr(int(f)) if f == int(f) else repr(f)
+    except (TypeError, ValueError, OverflowError):
+        return s.lower()
 
 
 def _safe_filename(name: str, ext: str) -> str:
@@ -2108,6 +2384,20 @@ def _html_to_pdf(html_doc: str) -> "bytes | None":
         return None
 
 
+def _pdf_batch(htmls: list) -> list:
+    """Convert many documents to PDF across a process pool (one WeasyPrint per
+    core); serial fallback keeps the result identical if the pool is unavailable."""
+    if len(htmls) <= 1:
+        return [_html_to_pdf(h) for h in htmls]
+    try:
+        from concurrent.futures import ProcessPoolExecutor
+        workers = max(1, min(len(htmls), (os.cpu_count() or 2)))
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            return list(pool.map(_html_to_pdf, htmls, chunksize=4))
+    except Exception:  # noqa: BLE001 - no fork / sandboxed: do it in-process
+        return [_html_to_pdf(h) for h in htmls]
+
+
 @app.post("/api/render")
 def render_report(req: RenderRequest, request: Request):
     security.assert_workflow_access(req.workflow, _user(request))
@@ -2133,13 +2423,27 @@ def render_report(req: RenderRequest, request: Request):
         if not gby:
             html_doc = report.render_document(req.nodeId, req.workflow, _report_exec(c, req.workflow), req.title, page)
         else:
-            groups = _report_groups(c, req.workflow, req.nodeId, gby)
+            # One report per group, Alteryx-style. Real dealer batches run into the
+            # hundreds (the Performa workbook has ~700), so the ceiling is generous;
+            # it only guards against grouping on an unintended high-cardinality key.
+            compile_cache: dict = {}   # base compile is identical across groups
+            part_store: dict = {}      # each data node executed once, split by group
+            groups = _report_groups(c, req.workflow, req.nodeId, gby, cap=5000,
+                                    cache=compile_cache, store=part_store)
+            group_count = len(groups)
+            if req.limitDocs and req.limitDocs > 0:
+                groups = groups[:req.limitDocs]     # preview: the first document only
             docs = []
+            dn = report.data_nodes(req.nodeId, req.workflow)
+            stream_node = dn[0] if dn else None   # the Render tool's incoming records
             for gv in groups:
                 label = "(null)" if gv is None else str(gv)
                 title = f"{req.title or 'Velocity Report'} — {label}"
                 html_g = report.render_document(
-                    req.nodeId, req.workflow, _report_exec(c, req.workflow, gby, gv), title, page)
+                    req.nodeId, req.workflow,
+                    _report_exec(c, req.workflow, gby, gv, cache=compile_cache,
+                                 store=part_store, stream=stream_node),
+                    title, page)
                 docs.append({"group": label, "name": _safe_filename(label, "html"), "html": html_g})
     except (CompileError, VelError) as e:
         raise HTTPException(400, str(e)) from e
@@ -2163,10 +2467,17 @@ def render_report(req: RenderRequest, request: Request):
         import io
         import zipfile
         as_pdf = req.format == "pdf"
+        pdfs: list = [None] * len(docs)
+        if as_pdf and docs:
+            # WeasyPrint is CPU-bound Python, so threads gain nothing under the GIL;
+            # a process pool turns a 700-letter batch from ~6 min serial into the
+            # wall time of one core's share. Falls back to serial if the pool can't
+            # start (restricted container).
+            pdfs = _pdf_batch([d["html"] for d in docs])
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
             used: set[str] = set()
-            for d in docs:
+            for d, pdf in zip(docs, pdfs):
                 ext = "pdf" if as_pdf else "html"
                 nm = d["name"].rsplit(".", 1)[0] + f".{ext}"
                 k = 2
@@ -2175,7 +2486,6 @@ def render_report(req: RenderRequest, request: Request):
                     k += 1
                 used.add(nm)
                 if as_pdf:
-                    pdf = _html_to_pdf(d["html"])
                     if pdf is None:  # engine down: ship HTML rather than nothing
                         nm = nm.rsplit(".", 1)[0] + ".html"
                         z.writestr(nm, d["html"])
@@ -2187,7 +2497,7 @@ def render_report(req: RenderRequest, request: Request):
         return Response(content=buf.getvalue(), media_type="application/zip",
                         headers={"Content-Disposition": f'attachment; filename="{fname}"'})
     return {"documents": [{"group": d["group"], "name": d["name"], "html": d["html"]} for d in docs],
-            "title": req.title or "Velocity Report", "groupBy": gby}
+            "title": req.title or "Velocity Report", "groupBy": gby, "groupCount": group_count}
 
 
 @app.post("/api/chart")
@@ -2295,19 +2605,26 @@ def email_report(req: EmailRequest, request: Request) -> dict[str, Any]:
                 raise HTTPException(400, "Per-group email: set the Group by field.")
             if not to_field:
                 raise HTTPException(400, "Per-group email: set the To field (column holding each recipient's address).")
-            groups = _report_groups(c, req.workflow, req.nodeId, gby, cap=1000)
+            _ecache: dict = {}   # compile once, materialise once, for the whole merge
+            _estore: dict = {}
+            groups = _report_groups(c, req.workflow, req.nodeId, gby, cap=1000,
+                                    cache=_ecache, store=_estore)
             if len(groups) > cap:
                 raise HTTPException(400, f"{len(groups)} groups exceeds the send cap ({cap}). Raise 'cap' on the Email tool if intended.")
+            _edn = report.data_nodes(req.nodeId, req.workflow)
+            _estream = _edn[0] if _edn else None
             for gv in groups:
                 label = "(null)" if gv is None else str(gv)
-                ctx = _group_context(c, req.workflow, req.nodeId, gby, gv)
+                ctx = _group_context(c, req.workflow, req.nodeId, gby, gv, cache=_ecache, store=_estore)
                 to = str(ctx.get(to_field) or "").strip()
                 if not addr_re.match(to):
                     skipped.append({"group": label, "reason": f"invalid or missing address in '{to_field}': {to!r}"})
                     continue
                 subject = report.substitute(subject_tpl, ctx)
                 html_doc = report.render_document(
-                    req.nodeId, req.workflow, _report_exec(c, req.workflow, gby, gv), subject,
+                    req.nodeId, req.workflow,
+                    _report_exec(c, req.workflow, gby, gv, cache=_ecache, store=_estore,
+                                 stream=_estream), subject,
                     nodes_of(req.workflow).get(req.nodeId, {}).get("config") or {})
                 item = {"group": label, "to": to, "subject": subject, "html": html_doc,
                         "attach_name": "", "attach_bytes": b"", "attach_type": ""}

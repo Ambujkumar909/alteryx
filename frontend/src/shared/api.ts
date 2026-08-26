@@ -361,14 +361,23 @@ export interface RenderResult {
   html?: string;
   title: string;
   groupBy?: string;
+  /** Total groups in a grouped render — `documents` may hold only the first (preview). */
+  groupCount?: number;
   documents?: { group: string; name: string; html: string }[];
 }
 
-export async function renderReport(workflow: unknown, nodeId: string, title: string): Promise<RenderResult> {
+/** `limitDocs`: for a grouped report, build only the first N documents (preview
+ *  wants one — composing all 700 dealer letters to show the first was the delay). */
+export async function renderReport(
+  workflow: unknown,
+  nodeId: string,
+  title: string,
+  opts: { limitDocs?: number } = {},
+): Promise<RenderResult> {
   const res = await fetch(`${BASE}/api/render`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ workflow, nodeId, title }),
+    body: JSON.stringify({ workflow, nodeId, title, limitDocs: opts.limitDocs ?? 0 }),
   });
   if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail ?? `Render failed (${res.status})`);
   return res.json();

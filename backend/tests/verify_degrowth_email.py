@@ -335,9 +335,9 @@ c162 = W.check_unique('162 unique', '162', c161)
 
 # 163 formula ------------------------------------------------------------------------
 c163 = W.fetch('163')
-PRE = ("C:\\Users\\chandrakant.kamble\\OneDrive - D'DECOR HOME FABRICS PVT LTD"
-       "\\HI Salesroom\\zInitiatives\\Engagement\\Workflows\\2025-2026"
-       "\\30th June.26-Dgrowth Intimation\\Output\\")
+# The importer strips the author's OneDrive folder from path literals — Velocity
+# delivers by file name (download / attachment) — so the prefix is empty here.
+PRE = ""
 kc = find_key(c163[0])
 w162 = {key_of(r.get(find_key(c162[0]))): r for r in c162[1]}
 pcol = next(c for c in c162[0] if c.endswith('Proper') and 'City' not in c)
@@ -405,9 +405,7 @@ E = Wf(EML, '1', EDS)
 e1 = E.fetch('1')
 S.check('email 1 input', 'rows', len(e1[1]), 8)
 e2 = E.fetch('2')
-EPRE = ("C:\\Users\\chandrakant.kamble\\OneDrive - D'DECOR HOME FABRICS PVT LTD"
-        "\\Chanrkant\\Growth Scheme 2026\\29th Mar.26 Scheme Update"
-        "\\Final Letters Till 29 Mar\\\\")
+EPRE = ""   # folder prefix stripped at import (see PRE above): Output Path == [File Path]
 bad = 0
 for gr, sr in zip(e2[1], e1[1]):
     fp = sr.get('File Path')

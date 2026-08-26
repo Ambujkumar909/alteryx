@@ -371,8 +371,9 @@ c161 = check_joinmulti('161 joinmulti', '161', [c98, c160])
 c162 = check_unique('162 unique', '162', c161)
 
 c163 = fetch('163')
-PRE = ("C:\\Users\\chandrakant.kamble\\OneDrive - D'DECOR HOME FABRICS PVT LTD"
-       "\\Chanrkant\\15th Apr.26-Retailer Performa\\Output\\")
+# The importer strips the author's OneDrive folder from path literals (reports are
+# browser downloads / attachments, delivered by file name), so the prefix is empty.
+PRE = ""
 fn_col = next(c for c in c162[0] if c.endswith('FileName'))
 kc163 = find_key(c163[0])
 w163 = {key_of(r.get(find_key(c162[0]))): r for r in c162[1]}

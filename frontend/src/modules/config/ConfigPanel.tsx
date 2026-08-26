@@ -131,6 +131,19 @@ export function ConfigPanel() {
 
       <p className="v-config-blurb">{tool.blurb}</p>
 
+      {Array.isArray(node.config.importNotes) && node.config.importNotes.length > 0 && (
+        // Left by the .yxmd importer when a tool carried a path from the author's
+        // machine (C:\Users\…): says what Velocity does instead, right on the tool.
+        <div className="v-config-note">
+          <Icon name="Info" size={13} />
+          <div>
+            {(node.config.importNotes as string[]).map((m, i) => (
+              <p key={i}>{m}</p>
+            ))}
+          </div>
+        </div>
+      )}
+
       {tel && tel.status !== 'idle' && (
         <div className={`v-config-tel status-${tel.status}`}>
           <div>
@@ -244,6 +257,38 @@ function Field({
         />
       );
       break;
+    case 'image': {
+      // A picture picked from disk, stored inline as a data URL so the PDF engine
+      // (which cannot fetch browser URLs) embeds it exactly as previewed.
+      const src = typeof value === 'string' ? value : '';
+      control = (
+        <div className="v-imgpick">
+          {src ? <img className="v-imgpick-thumb" src={src} alt="" /> : <span className="v-imgpick-empty">No image</span>}
+          <label className="v-btn sm ghost" style={{ cursor: 'pointer' }}>
+            <Icon name="FolderOpen" size={13} /> {src ? 'Replace…' : 'Browse…'}
+            <input
+              type="file"
+              accept=".png,.jpg,.jpeg,.gif,.webp,.bmp,.svg"
+              style={{ display: 'none' }}
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = '';
+                if (!file) return;
+                const r = new FileReader();
+                r.onload = () => onChange(String(r.result));
+                r.readAsDataURL(file);
+              }}
+            />
+          </label>
+          {src && (
+            <button className="v-btn sm ghost" type="button" onClick={() => onChange('')} title="Remove image">
+              <Icon name="X" size={13} />
+            </button>
+          )}
+        </div>
+      );
+      break;
+    }
     case 'number':
       control = (
         <input

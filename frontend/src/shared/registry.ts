@@ -107,7 +107,7 @@ export const TOOLS: ToolMeta[] = [
     favorite: true,
     runnable: true,
     config: [
-      f('path', 'Destination path', 'text', { default: 'output/result.parquet', placeholder: 's3://bucket/path.parquet' }),
+      f('path', 'File name (downloads in your browser)', 'text', { default: 'result.csv', placeholder: 'e.g. cleaned.xlsx', help: 'Velocity runs in the browser: the output is a download, not a write to a folder. For a cloud path use the S3 / Delta output tools.' }),
       f('format', 'Format', 'select', {
         default: 'csv',
         options: [
@@ -742,6 +742,7 @@ export const TOOLS: ToolMeta[] = [
   t({ toolId: 'velocity.render', name: 'Render', category: 'reporting', icon: 'FileOutput', blurb: 'Compose snippets into a report — single document, or one per group (Alteryx-style).', inputs: [IN()], outputs: [], capabilities: [], config: [
     f('title', 'Report title', 'text', { placeholder: 'e.g. Monthly Sales Report' }),
     f('groupBy', 'Group into separate reports by', 'column', { help: 'One document per value of this column — every table, chart and [Field] text filters to the group.' }),
+    f('outputName', 'Download file name', 'text', { placeholder: 'report.pdf', help: 'Reports download in the browser (grouped: a zip, one file per group). Designer\'s output folder does not apply here.' }),
   ] }),
   t({ toolId: 'velocity.emailsend', name: 'Email', category: 'reporting', icon: 'Send', blurb: 'Email the report — one message, or one per group with personalized subject + attachment.', inputs: [IN()], outputs: [], capabilities: [], config: [
     f('mode', 'Send', 'select', { default: 'single', options: [{ value: 'single', label: 'One email (to a list)' }, { value: 'perGroup', label: 'One email per group (mail merge)' }] }),
@@ -762,7 +763,14 @@ export const TOOLS: ToolMeta[] = [
   ] }),
   t({ toolId: 'velocity.image', name: 'Image', category: 'reporting', icon: 'Image', blurb: 'Embed an image in a report.', inputs: [IN('input', 'In', 'optional')], outputs: [OUT()], capabilities: [], config: [f('src', 'Image URL', 'text'), f('caption', 'Caption', 'text')] }),
   t({ toolId: 'velocity.textbox', name: 'Report Text', category: 'reporting', icon: 'Type', blurb: 'Text snippet — embed data with [FieldName] placeholders (connect an input).', inputs: [IN('input', 'In', 'optional')], outputs: [OUT()], capabilities: [], config: [f('text', 'Text', 'textarea', { placeholder: 'Dear [Customer Name],\nYour total sale this year is [Total Sale]…' })] }),
-  t({ toolId: 'velocity.headerfooter', name: 'Header / Footer', category: 'reporting', icon: 'PanelTop', blurb: 'Wrap the report with a header and footer.', inputs: [IN()], outputs: [OUT()], capabilities: [], config: [f('header', 'Header text', 'text'), f('footer', 'Footer text', 'text')] }),
+  t({ toolId: 'velocity.headerfooter', name: 'Header / Footer', category: 'reporting', icon: 'PanelTop', blurb: 'Wrap the report with a header and footer.', inputs: [IN()], outputs: [OUT()], capabilities: [], config: [
+    f('header', 'Header text', 'text'),
+    f('footer', 'Footer text', 'text'),
+    // An imported Alteryx header macro carries a logo (a path on the author's
+    // machine) and a date format; both are editable here after import.
+    f('logo', 'Logo', 'image', { help: 'Pick a PNG/JPG — it is embedded in the report and PDF.' }),
+    f('dateFormat', 'Date format', 'text', { placeholder: '%B, %Y  →  August, 2026', help: 'Python strftime codes; blank hides the date.' }),
+  ] }),
 
   /* --------------------------- Documentation ------------------------- */
   t({ toolId: 'velocity.comment', name: 'Comment', category: 'documentation', icon: 'MessageSquare', blurb: 'Annotate the canvas.', inputs: [], outputs: [], capabilities: [], favorite: true, config: [f('text', 'Comment', 'textarea', { default: 'Note…' })] }),

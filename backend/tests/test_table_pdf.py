@@ -344,13 +344,19 @@ S.run(T, 'preserves the schema exactly', lambda:
       list(out_rows()[0].keys()), ['Category', 'Last Year', 'This Year', 'Growth %'])
 S.run(T, 'preserves values exactly', lambda: out_rows()[0]['Last Year'], 359778)
 S.run(T, 'maxRecords caps the written rows', lambda: len(out_rows({}, 2)), 2)
-S.run(T, 'importer decodes the destination path', lambda:
-      yxmd.convert(
-        b'<AlteryxDocument><Nodes><Node ToolID="1">'
-        b'<GuiSettings Plugin="AlteryxBasePluginsGui.DbFileOutput.DbFileOutput"/>'
-        b'<Properties><Configuration><File>C:\\out\\r.xlsx</File></Configuration>'
-        b'</Properties></Node></Nodes></AlteryxDocument>')['nodes'][0]['config'],
-      {'path': 'C:\\out\\r.xlsx', 'format': 'xlsx'})
+# Designer wrote to a folder on the author's machine; the browser app downloads
+# instead, so the destination becomes the file NAME, the original path is kept for
+# the panel, and an import note says what happens now.
+_ocfg = yxmd.convert(
+    b'<AlteryxDocument><Nodes><Node ToolID="1">'
+    b'<GuiSettings Plugin="AlteryxBasePluginsGui.DbFileOutput.DbFileOutput"/>'
+    b'<Properties><Configuration><File>C:\\out\\r.xlsx|||Sheet1</File></Configuration>'
+    b'</Properties></Node></Nodes></AlteryxDocument>')['nodes'][0]['config']
+S.check(T, 'importer keeps the file NAME as the download name', _ocfg.get('path'), 'r.xlsx')
+S.check(T, 'importer keeps the Excel sheet', _ocfg.get('sheet'), 'Sheet1')
+S.check(T, 'importer detects the format', _ocfg.get('format'), 'xlsx')
+S.check(T, 'importer remembers the machine path', _ocfg.get('originalPath'), 'C:\\out\\r.xlsx|||Sheet1')
+S.check(T, 'importer explains the change on the tool', bool(_ocfg.get('importNotes')), True)
 
 # ============================================ NUMBER FORMAT (Places/Postfix)
 # The .yxmd Table writes Places (decimals) and Postfix — NOT DecimalPlaces /

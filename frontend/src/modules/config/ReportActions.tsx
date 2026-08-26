@@ -43,11 +43,13 @@ export function ReportRender({ nodeId }: { nodeId: string }) {
         openBlob(await renderReportBinary(workflow, nodeId, title, 'zip'), `${safe}.zip`);
         return;
       }
-      const r = await renderReport(workflow, nodeId, title);
+      // Preview of a grouped report needs ONE document, not all of them.
+      const r = await renderReport(workflow, nodeId, title, kind === 'preview' ? { limitDocs: 1 } : {});
       const first = r.documents?.[0];
       if (r.documents && first) {
         openBlob(new Blob([first.html], { type: 'text/html' }));
-        setNote(`${r.documents.length} documents (one per ${r.groupBy}) — previewing "${first.group}". Download gets all.`);
+        const n = r.groupCount ?? r.documents.length;
+        setNote(`${n} documents (one per ${r.groupBy}) — previewing "${first.group}". Download gets all.`);
       } else if (r.html) {
         if (kind === 'html') openBlob(new Blob([r.html], { type: 'text/html' }), `${safe}.html`);
         else openBlob(new Blob([r.html], { type: 'text/html' }));

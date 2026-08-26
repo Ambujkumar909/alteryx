@@ -85,7 +85,8 @@ export type ConfigFieldType =
   | 'source'          // Input Data source picker (upload + datasets)
   | 'selectGrid'      // Select tool: keep/rename/retype/reorder grid
   | 'formulaList'     // Formula tool: multiple expressions
-  | 'sortList';       // Sort tool: multiple sort keys
+  | 'sortList'        // Sort tool: multiple sort keys
+  | 'image';          // picture picked from disk, stored inline as a data URL (report logo)
 
 export interface ConfigField {
   key: string;

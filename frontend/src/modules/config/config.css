@@ -85,6 +85,44 @@
   line-height: 1.5;
 }
 
+/* Importer note: this tool carried a path from the Designer machine. */
+.v-config-note {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  margin: 0 var(--sp-4) var(--sp-3);
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: var(--fs-12);
+  line-height: 1.45;
+  color: var(--v-text);
+  background: color-mix(in srgb, #f59e0b 14%, transparent);
+  border: 1px solid color-mix(in srgb, #f59e0b 45%, transparent);
+}
+.v-config-note svg { flex: none; margin-top: 2px; color: #d97706; }
+.v-config-note p { margin: 0; }
+.v-config-note p + p { margin-top: 4px; }
+
+/* Image field: thumbnail + Browse…, value stored as a data URL. */
+.v-imgpick {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.v-imgpick-thumb {
+  height: 34px;
+  max-width: 120px;
+  object-fit: contain;
+  border-radius: 6px;
+  background: #fff;
+  border: 1px solid var(--v-border);
+  padding: 2px;
+}
+.v-imgpick-empty {
+  font-size: var(--fs-12);
+  color: var(--v-text-dim);
+}
+
 /* telemetry mini-panel */
 .v-config-tel {
   margin: 0 var(--sp-4) var(--sp-3);

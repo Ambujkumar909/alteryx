@@ -235,4 +235,22 @@ S.run(T, 'KILL SWITCH: response flags email disabled', lambda:
 S.run(T, 'KILL SWITCH: nothing was sent', lambda:
       _try_send(_hot).get('sent', 0), 0)
 
+# Map a recipient COLUMN in single mode -> one email to everyone in it
+# (Alteryx 'email the whole list'), invalid addresses skipped.
+T = 'Email · recipient column'
+LIST = upload_csv('emaillist.csv',
+                  'To,Subject\na@x.invalid,Hi\nb@x.invalid,Hi\na@x.invalid,Hi\nnope,Hi\n')
+def _maplist():
+    w = WF(); s = w.src(LIST)
+    e = w.node('velocity.emailsend', {'mode': 'single', 'toField': 'To', 'subject': 'U'})
+    w.edge(s, e)
+    return _post_json('/api/report/email', {'workflow': w.json(), 'nodeId': e, 'dryRun': True})
+_ml = _maplist()
+S.check(T, 'single mode composes ONE email to the whole column', _ml['wouldSend'], 1)
+S.check(T, 'every distinct valid address in the column is a recipient',
+        sorted(_ml['recipients'][0]['to'].split(', ')),
+        ['a@x.invalid', 'b@x.invalid'], 'deduped; invalid "nope" dropped')
+S.check(T, 'the invalid address is reported as skipped, not sent',
+        bool(_ml.get('skipped')), True)
+
 sys.exit(1 if S.summary() else 0)

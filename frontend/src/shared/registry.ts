@@ -744,10 +744,12 @@ export const TOOLS: ToolMeta[] = [
     f('groupBy', 'Group into separate reports by', 'column', { help: 'One document per value of this column — every table, chart and [Field] text filters to the group.' }),
   ] }),
   t({ toolId: 'velocity.emailsend', name: 'Email', category: 'reporting', icon: 'Send', blurb: 'Email the report — one message, or one per group with personalized subject + attachment.', inputs: [IN()], outputs: [], capabilities: [], config: [
-    f('mode', 'Send', 'select', { default: 'single', options: [{ value: 'single', label: 'One email' }, { value: 'perGroup', label: 'One email per group (mail merge)' }] }),
-    f('to', 'To (comma-separated)', 'text', { visibleWhen: (c) => (c.mode ?? 'single') === 'single' }),
+    f('mode', 'Send', 'select', { default: 'single', options: [{ value: 'single', label: 'One email (to a list)' }, { value: 'perGroup', label: 'One email per group (mail merge)' }] }),
     f('groupBy', 'Group by', 'column', { visibleWhen: (c) => c.mode === 'perGroup', help: 'One email per value of this column.' }),
-    f('toField', 'To field', 'column', { visibleWhen: (c) => c.mode === 'perGroup', help: 'Column holding each group\'s recipient address.' }),
+    f('toField', 'To — recipient column', 'column', {
+      help: 'Pick the column of email addresses. In "One email" mode the message '
+        + 'goes to everyone in it; in mail-merge mode it is each group\'s recipient.' }),
+    f('to', 'or type addresses', 'text', { visibleWhen: (c) => (c.mode ?? 'single') === 'single', help: 'Comma-separated. Leave blank to use the recipient column.' }),
     f('subject', 'Subject', 'text', { help: 'Use [FieldName] to insert values, e.g. Performa — [Parent Name]' }),
     f('attachReport', 'Attach the report', 'bool', { default: false, visibleWhen: (c) => c.mode === 'perGroup' }),
     f('attachFormat', 'Attachment format', 'select', { default: 'html', options: [{ value: 'html', label: 'HTML (self-contained)' }, { value: 'pdf', label: 'PDF' }], visibleWhen: (c) => c.attachReport === true }),

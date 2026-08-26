@@ -2324,8 +2324,24 @@ def email_report(req: EmailRequest, request: Request) -> dict[str, Any]:
                 outbox.append(item)
         else:
             to = (req.to or cfg.get("to") or "").strip()
+            # 'To field' in single mode: gather EVERY address in that column and
+            # send one message to all of them (Alteryx 'email the whole list').
+            if not to and to_field:
+                addrs, bad = [], 0
+                for v in _report_groups(c, req.workflow, req.nodeId, to_field, cap=5000):
+                    a = str(v or "").strip()
+                    if addr_re.match(a):
+                        if a not in addrs:
+                            addrs.append(a)
+                    elif a:
+                        bad += 1
+                if not addrs:
+                    raise HTTPException(400, f"No valid email addresses in column '{to_field}'.")
+                if bad:
+                    skipped.append({"group": "", "reason": f"{bad} invalid address(es) in '{to_field}' skipped"})
+                to = ", ".join(addrs)
             if not to:
-                raise HTTPException(400, "Set a To address.")
+                raise HTTPException(400, "Set a To address, or pick a To field (column of addresses).")
             html_doc = report.render_document(req.nodeId, req.workflow, _report_exec(c, req.workflow), subject_tpl,
                                               nodes_of(req.workflow).get(req.nodeId, {}).get("config") or {})
             item = {"group": "", "to": to, "subject": subject_tpl, "html": html_doc,

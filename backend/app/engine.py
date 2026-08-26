@@ -4,6 +4,7 @@ Each node becomes a nested subquery; DuckDB's optimizer fuses and streams the
 whole graph. No data is materialized between tools. Preview = wrap + LIMIT.
 """
 from __future__ import annotations
+import re
 from typing import Callable
 from .vel import vel_to_sql
 
@@ -217,10 +218,28 @@ class Compiler:
             raise CompileError(f"Node {node_id} has no '{anchor}' input")
         return self.sql_for(*srcs[0])
 
-    def _joinmulti_select(self, sqls: list[str], keys, n: int) -> str:
+    def _joinmulti_select(self, sqls: list[str], keys, n: int,
+                          renames: "dict | None" = None,
+                          drops: "set | None" = None) -> str:
         """Join Multiple projection: keys COALESCE'd across all inputs; every other
         column kept, with an input-number suffix when its name repeats (Alteryx
-        marks duplicates for manual deselection — auto-renaming is safer)."""
+        marks duplicates for manual deselection — auto-renaming is safer).
+
+        renames/drops apply the tool's embedded SelectFields (keyed on the
+        Input_#N_<field> names Alteryx exposes) so a Layout downstream finds the
+        renamed field (Input_#1_Layout -> SALES1) instead of losing that section."""
+        renames = renames or {}
+        drops = drops or set()
+        # SelectFields name columns as Input_#N_<field>. The exact alias is applied
+        # in the alias loop below. As a fallback we also match the BASE field name
+        # (Input_#1_Layout -> Layout -> SALES1) for the case our input numbering
+        # differs from Alteryx's — but ONLY when that base maps to a single rename,
+        # so a join that renames Input_#1..5_Layout -> L1..L5 does not collide.
+        _bases: dict[str, list[str]] = {}
+        for _k, _v in renames.items():
+            _b = re.sub(r"^Input_#\d+_", "", _k)
+            _bases.setdefault(_b, []).append(_v)
+        base_ren = {b: vs[0] for b, vs in _bases.items() if len(vs) == 1}
         # keys arrives either as one shared list or per-input lists
         kbi = keys if keys and isinstance(keys[0], list) else [list(keys)] * n
         while len(kbi) < n:
@@ -245,7 +264,7 @@ class Compiler:
             for c in cols:
                 if c.lower() in keyset or c == "__rn":
                     continue
-                name = c
+                name = base_ren.pop(c, c)         # apply SelectFields rename by base name
                 if name.lower() in seen:
                     base, k2 = f"{c}_{i + 1}", 2
                     name = base
@@ -264,8 +283,11 @@ class Compiler:
                 alias = f"Input_#{i + 1}_{c}"
                 if alias.lower() in seen:
                     continue
+                if alias in drops:
+                    continue                      # deselected in the tool's SelectFields
+                out_name = renames.get(alias, alias)
                 seen.add(alias.lower())
-                parts.append(f"j{i}.{q(c)} AS {q(alias)}")
+                parts.append(f"j{i}.{q(c)} AS {q(out_name)}")
         return ", ".join(parts) if parts else "*"
 
     def sql_for(self, node_id: str, anchor: str) -> str:
@@ -664,11 +686,17 @@ class Compiler:
             if len(srcs) == 1:
                 # Alteryx accepts a single connection: the output is that input,
                 # sorted by the join fields (the Degrowth workflow wires exactly
-                # this — Join Multiple 155 with one feed).
+                # this — Join Multiple 155 with one feed). The tool's SelectFields
+                # still apply, so a lone-input join renames/deselects and exposes
+                # the Input_#1_<field> aliases exactly like a multi-input one.
                 one = self.sql_for(*srcs[0])
                 kbi1 = cfg.get("keysByInput") or [cfg.get("keys") or []]
-                okeys = ", ".join(q(k) for k in (kbi1[0] if kbi1 else []) if k)
-                return f"SELECT * FROM ({one})" + (f" ORDER BY {okeys}" if okeys else "")
+                keys1 = [k for k in (kbi1[0] if kbi1 else []) if k]
+                sel = self._joinmulti_select(
+                    [one], [keys1] if keys1 else [], 1,
+                    cfg.get('renames'), set(cfg.get('drops') or []))
+                okeys = ", ".join(q(k) for k in keys1)
+                return f"SELECT {sel} FROM ({one}) j0" + (f" ORDER BY {okeys}" if okeys else "")
             inner = bool(cfg.get("innerOnly"))
             jkind = "JOIN" if inner else "FULL OUTER JOIN"
             sqls = [self.sql_for(sid, sa) for sid, sa in srcs]
@@ -680,7 +708,8 @@ class Compiler:
                     prev = " , ".join(f"j{k}.__rn" for k in range(i))
                     on = f"j{i}.__rn = COALESCE({prev})" if i > 1 else f"j{i}.__rn = j0.__rn"
                     frm += f" {jkind} {parts[i]} j{i} ON {on}"
-                sel = self._joinmulti_select(sqls, [], len(srcs))
+                sel = self._joinmulti_select(sqls, [], len(srcs),
+                                             cfg.get('renames'), set(cfg.get('drops') or []))
                 rord = "COALESCE(" + ", ".join(f"j{i}.__rn" for i in range(len(parts))) + ")"
                 return f"SELECT {sel} FROM {frm} ORDER BY {rord}"
 
@@ -706,7 +735,8 @@ class Compiler:
                     lhs = f"COALESCE({prev})" if i > 1 else f"j0.{q(kbi[0][p])}"
                     conds.append(f"j{i}.{q(kbi[i][p])} = {lhs}")
                 frm += f" {jkind} ({sqls[i]}) j{i} ON {' AND '.join(conds)}"
-            sel = self._joinmulti_select(sqls, kbi, len(srcs))
+            sel = self._joinmulti_select(sqls, kbi, len(srcs),
+                                         cfg.get('renames'), set(cfg.get('drops') or []))
             # Alteryx sorts Join Multiple output by the join fields; order by the
             # COALESCE'd key so full-outer rows from any input sort together.
             oexprs = ", ".join(

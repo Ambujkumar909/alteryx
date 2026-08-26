@@ -39,6 +39,7 @@ export function ConfigPanel() {
   const node = useStore((s) => s.workflow.nodes.find((n) => n.id === s.selectedNodeId));
   const workflow = useStore((s) => s.workflow);
   const updateConfig = useStore((s) => s.updateConfig);
+  const setDisabled = useStore((s) => s.setDisabled);
   const tel = useStore((s) => (selectedId ? s.telemetry[selectedId] : undefined));
   const setPreview = useStore((s) => s.setPreview);
   const toggleConfig = useStore((s) => s.toggleConfig);
@@ -94,6 +95,17 @@ export function ConfigPanel() {
       <div className="v-config-head">
         <span className="v-config-eyebrow">Configuration</span>
         <div style={{ display: 'flex', gap: 4 }}>
+          <button
+            className={`v-btn icon ghost${node.config.disabled ? ' danger' : ''}`}
+            title={
+              node.toolId === 'velocity.container'
+                ? node.config.disabled ? 'Enable container (and tools inside)' : 'Disable container (and tools inside)'
+                : node.config.disabled ? 'Enable tool' : 'Disable tool'
+            }
+            onClick={() => setDisabled(node.id, !node.config.disabled)}
+          >
+            <Icon name={node.config.disabled ? 'PlayCircle' : 'PauseCircle'} size={15} />
+          </button>
           {tool.outputs[0] && (
             <button className="v-btn icon ghost" title="Preview output" onClick={() => setPreview(node.id, tool.outputs[0]!.name)}>
               <Icon name="Eye" size={15} />

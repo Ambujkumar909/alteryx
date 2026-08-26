@@ -486,10 +486,34 @@ def _cfg_joinmulti(c: ET.Element) -> dict:
         per.append((n, [f for f in fields if f]))
     per.sort(key=lambda t: t[0])
     keys_by_input = [f for _n, f in per]
-    return {"mode": "position" if _bool(c.find("JoinByRecPos")) else "fields",
-            "keysByInput": keys_by_input,
-            "keys": keys_by_input[0] if keys_by_input else [],
-            "innerOnly": _bool(c.find("OutputJoinOnly"))}
+    # Join Multiple also carries an embedded field SELECT/RENAME list (Input_#N_
+    # names), e.g. Input_#1_Layout -> SALES1. Downstream Layouts reference the
+    # RENAMED names, so dropping this silently deleted whole report sections.
+    renames: dict[str, str] = {}
+    drops: list[str] = []
+    unknown_keep = True
+    for sf in c.findall(".//SelectFields/SelectField"):
+        fld = sf.get("field") or ""
+        if fld == "*Unknown":
+            unknown_keep = sf.get("selected", "True").lower() != "false"
+            continue
+        if not fld:
+            continue
+        if sf.get("selected", "True").lower() == "false":
+            drops.append(fld)
+        elif sf.get("rename") and sf.get("rename") != fld:
+            renames[fld] = sf.get("rename")
+    cfg = {"mode": "position" if _bool(c.find("JoinByRecPos")) else "fields",
+           "keysByInput": keys_by_input,
+           "keys": keys_by_input[0] if keys_by_input else [],
+           "innerOnly": _bool(c.find("OutputJoinOnly"))}
+    if renames:
+        cfg["renames"] = renames
+    if drops:
+        cfg["drops"] = drops
+    if not unknown_keep:
+        cfg["unknownKeep"] = False
+    return cfg
 
 
 def _cfg_arrange(c: ET.Element) -> tuple[dict, list[str]]:

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import sys
 import time
 from datetime import date, datetime
@@ -145,13 +146,19 @@ class Wf:
                 {k[:1] for k in gm} == {k[:1] for k in all_keys}, True)
         # replay the engine's friendly-name pass to bind columns, then verify VALUES
         global_keys = {k.lower() for ks in kbi[:len(inputs)] for k in ks}
+        # SelectFields base-name renames (Input_#1_Layout -> SALES1), applied once
+        # per base when the base maps to a single rename -- mirrors _joinmulti_select.
+        _bases: dict = {}
+        for _k, _v in (cfg.get('renames') or {}).items():
+            _bases.setdefault(re.sub(r'^Input_#\d+_', '', _k), []).append(_v)
+        base_ren = {b: vs[0] for b, vs in _bases.items() if len(vs) == 1}
         seen = set(global_keys)
         friendly = {}
         for i0, (icols, _m) in enumerate(maps):
             for c in icols:
                 if c.lower() in global_keys:
                     continue
-                nm = c
+                nm = base_ren.pop(c, c)
                 if nm.lower() in seen:
                     base, k2 = f'{c}_{i0 + 1}', 2
                     nm = base

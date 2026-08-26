@@ -76,6 +76,7 @@ interface StoreState {
   removeNode: (id: string) => void;
   moveNode: (id: string, x: number, y: number) => void;
   updateConfig: (id: string, patch: Record<string, unknown>) => void;
+  setDisabled: (id: string, disabled: boolean) => void;
   renameNode: (id: string, label: string) => void;
   addEdge: (e: Omit<WorkflowEdge, 'id'>) => void;
   removeEdge: (id: string) => void;
@@ -179,6 +180,32 @@ export const useStore = create<StoreState>((set, get) => ({
         nodes: s.workflow.nodes.map((n) => (n.id === id ? { ...n, config: { ...n.config, ...patch } } : n)),
       },
     })),
+
+  setDisabled: (id, disabled) =>
+    set((s) => {
+      const host = s.workflow.nodes.find((n) => n.id === id);
+      if (!host) return {};
+      // Enabling/disabling a container carries every tool framed inside it.
+      const ids = new Set<string>([id]);
+      if (host.toolId === 'velocity.container') {
+        const x0 = host.x;
+        const y0 = host.y;
+        const x1 = x0 + (Number(host.config.width) || 320);
+        const y1 = y0 + (Number(host.config.height) || 180);
+        for (const n of s.workflow.nodes) {
+          if (n.id === id || n.toolId === 'velocity.container') continue;
+          if (n.x >= x0 && n.x <= x1 && n.y >= y0 && n.y <= y1) ids.add(n.id);
+        }
+      }
+      return {
+        workflow: {
+          ...s.workflow,
+          nodes: s.workflow.nodes.map((n) =>
+            ids.has(n.id) ? { ...n, config: { ...n.config, disabled } } : n,
+          ),
+        },
+      };
+    }),
 
   renameNode: (id, label) =>
     set((s) => ({

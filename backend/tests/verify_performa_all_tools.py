@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import sys
 import time
 from datetime import date, datetime
@@ -225,13 +226,19 @@ def check_joinmulti(name, nid, inputs):
     # input-number suffix; any column named like a join key is folded away).
     # Naming is replayed; the JOIN VALUES are what is verified independently.
     global_keys = {k.lower() for ks in kbi[:len(inputs)] for k in ks}
+    # SelectFields base-name renames (Input_#1_Layout -> SALES1), applied once per
+    # base when the base maps to a single rename -- mirrors _joinmulti_select.
+    _bases: dict = {}
+    for _k, _v in (cfg.get('renames') or {}).items():
+        _bases.setdefault(re.sub(r'^Input_#\d+_', '', _k), []).append(_v)
+    base_ren = {b: vs[0] for b, vs in _bases.items() if len(vs) == 1}
     seen = set(global_keys)
     friendly = {}
     for i0, (icols, _m, _ks) in enumerate(maps):
         for c in icols:
             if c.lower() in global_keys:
                 continue
-            name = c
+            name = base_ren.pop(c, c)
             if name.lower() in seen:
                 base, k2 = f'{c}_{i0 + 1}', 2
                 name = base

@@ -87,39 +87,91 @@ def report_sources(nid: str, nodes: dict, edges: list, depth: int = 0,
 
 
 def snippet_fields(nid: str, nodes: dict, edges: list, depth: int = 0,
-                   seen: "set[str] | None" = None) -> "dict[str, str]":
+                   cache: "dict[str, dict] | None" = None) -> "dict[str, str]":
     """Map of report FIELD NAME -> the node that produces it, upstream of `nid`.
 
     An Alteryx Report Text with `Output: H1` puts its snippet in a field called H1;
     a Layout then names the fields it wants, in the order it wants them. Without
     this map a Layout can only take its inputs in graph order, which is not the
     order the report was authored in.
+
+    Results are MEMOISED per node. Report graphs are diamonds — the same subtree
+    is reached through several joins — and an earlier design returned {} on the
+    second visit, silently dropping a node's fields on whichever path arrived
+    later (the SALES layout's own 'Layout' output vanished that way).
     """
-    if seen is None:
-        seen = set()
-    if nid in seen or depth > 20 or nid not in nodes:
+    if cache is None:
+        cache = {}
+    if nid in cache:
+        return cache[nid]
+    if depth > 40 or nid not in nodes:
         return {}
-    seen.add(nid)
+    cache[nid] = {}                      # cycle guard: in-progress marker
     ins = [e["source"] for e in edges if e["target"] == nid]
     # Join Multiple disambiguates same-named fields from different inputs with an
     # Input_#N_ prefix, and snippet fields are no exception — the Degrowth report
     # has two Report Texts both writing 'ACCOUNTS HEADER', and the layout downstream
     # asks for 'ACCOUNTS HEADER' and 'Input_#3_ACCOUNTS HEADER' by those names.
-    prefix = {}
-    if (nodes.get(nid) or {}).get("toolId") == "velocity.joinmulti":
-        prefix = {s: f"Input_#{i + 1}_" for i, s in enumerate(ins)}
+    this = nodes.get(nid) or {}
+    is_jm = this.get("toolId") == "velocity.joinmulti"
+    prefix = {s: f"Input_#{i + 1}_" for i, s in enumerate(ins)} if is_jm else {}
     out: dict[str, str] = {}
     for s in ins:
-        cfg = (nodes.get(s) or {}).get("config") or {}
-        field = cfg.get("outputField")
-        sub = snippet_fields(s, nodes, edges, depth + 1, seen)
+        field = _snippet_out_name(nodes.get(s) or {})
+        sub = snippet_fields(s, nodes, edges, depth + 1, cache)
         if field:
-            sub.setdefault(field, s)
+            # A node's OWN output field maps to the node itself, overriding any
+            # same-named field that bubbled up from deeper (a Layout's 'Layout'
+            # output is the whole composed layout, not the inner layout it wraps).
+            sub[field] = s
         for k, v in sub.items():
+            # A child join's own Input_#N_ aliases are meaningful ONLY at that
+            # join — bubbling them up lets an inner join's Input_#2_Layout hijack
+            # an outer join's Input_#2_Layout (different inputs, same label). Drop
+            # them here; THIS join re-derives its own Input_#N_ from its inputs.
+            if k.startswith("Input_#"):
+                continue
             out.setdefault(k, v)
             if s in prefix:
                 out.setdefault(prefix[s] + k, v)
+    # Apply this Join Multiple's SelectFields renames so a downstream Layout finds
+    # the RENAMED snippet (Input_#1_Layout -> SALES1). Our input numbering need not
+    # match Alteryx's, so match on the BASE field name too.
+    if is_jm:
+        rn = (this.get("config") or {}).get("renames", {})
+        base_counts: dict[str, int] = {}
+        for k in rn:
+            base_counts[re.sub(r"^Input_#\d+_", "", k)] = base_counts.get(
+                re.sub(r"^Input_#\d+_", "", k), 0) + 1
+        for k, v in rn.items():
+            base = re.sub(r"^Input_#\d+_", "", k)
+            # exact Input_#N_ alias first; fall back to the bare base only when it
+            # is unambiguous (one rename), so L1..L5 <- Input_#1..5_Layout don't
+            # all collapse onto the same source node.
+            src = out.get(k)
+            if src is None and base_counts.get(base) == 1:
+                src = out.get(base)
+            if src is not None:
+                out.setdefault(v, src)
+    cache[nid] = out
     return out
+
+
+def _snippet_out_name(node: dict) -> "str | None":
+    """The field name a report tool writes its snippet into (what a downstream
+    Layout names). Textbox uses its configured output/attach field; Layout, Table
+    and Header/Footer default to Layout / Table / Header when unnamed."""
+    cfg = node.get("config") or {}
+    tool = node.get("toolId", "")
+    if tool == "velocity.textbox":
+        return cfg.get("outputField") or cfg.get("attachField")
+    if tool == "velocity.layout":
+        return cfg.get("outputField") or "Layout"
+    if tool == "velocity.table":
+        return cfg.get("outputField") or "Table"
+    if tool == "velocity.headerfooter":
+        return cfg.get("outputField") or "Header"
+    return cfg.get("outputField")
 
 
 def first_data_node(nid: str, nodes: dict, edges: list, depth: int = 0,
@@ -424,7 +476,13 @@ def build_snippet(node_id: str, workflow: dict, exec_sql: ExecFn, depth: int = 0
         # 'Attach to existing field' mode: this text wraps the snippet already on
         # the record rather than replacing it.
         pos = str(cfg.get("attach") or "").lower() or "above"
-        kids = "" if solo else "".join(
+        # solo (rendered as a named layout cell) normally suppresses the upstream
+        # chain so a header textbox doesn't drag the whole report under one cell.
+        # But an ATTACH-mode Report Text's wrapped content IS its value — a
+        # downstream layout that names this field expects the attached body, so
+        # keep the kids for attach mode (the `rendered` set still prevents dupes).
+        attach_mode = bool(cfg.get("attachField") or cfg.get("attach"))
+        kids = "" if (solo and not attach_mode) else "".join(
             build_snippet(k, workflow, exec_sql, depth + 1, rendered)
             for k in report_sources(node_id, nodes, edges))
         if kids:
@@ -512,11 +570,13 @@ def build_snippet(node_id: str, workflow: dict, exec_sql: ExecFn, depth: int = 0
             picked = [(order[i] if i < len(order) else "", k) for i, k in enumerate(kids)]
         else:
             # The grid resolved: it lists exactly the snippets to include, so a
-            # field it does not name is deliberately left out of this layout
-            # ("Select the snippets to include in the layout"). Mark the rest as
-            # rendered so a conduit further down does not smuggle them back in.
+            # DIRECTLY-wired snippet it does not name is left out ("Select the
+            # snippets to include"). Only suppress the layout's own direct inputs —
+            # marking deep transitive snippets rendered would delete tables a
+            # nested layout still needs (the SALES table lives inside L1's subtree).
+            direct = set(inputs())
             for name, src in fields.items():
-                if name not in order:
+                if name not in order and src in direct:
                     rendered.add(src)
 
         ori = str(cfg.get("orientation", "vertical")).lower()

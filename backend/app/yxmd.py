@@ -588,9 +588,21 @@ def _cfg_table(c: ET.Element) -> tuple[dict, list[str]]:
             col["width"] = f.get("Width")
         if f.get("Alignment"):
             col["align"] = _ALIGN.get(f.get("Alignment"), f.get("Alignment", "").lower())
-        for src, dst in (("DecimalPlaces", "decimals"), ("Prefix", "prefix"), ("Suffix", "suffix")):
-            if f.get(src):
-                col[dst] = f.get(src)
+        # Number format. Alteryx Report Table writes `Places` (decimal places) and
+        # `Postfix`/`Prefix` (NOT DecimalPlaces/Suffix — that mismatch dropped all
+        # numeric formatting, so cells rendered as raw floats). A formatted numeric
+        # column also gets thousands grouping, which is Alteryx's default.
+        places = f.get("Places")
+        if places is None or places == "":
+            places = f.get("DecimalPlaces")
+        if places is not None and places != "":
+            col["decimals"] = places
+            col["thousands"] = True
+        if f.get("Prefix"):
+            col["prefix"] = f.get("Prefix")
+        post = f.get("Postfix") or f.get("Suffix")
+        if post:
+            col["suffix"] = post
         cols.append(col)
 
     rules: list[dict] = []

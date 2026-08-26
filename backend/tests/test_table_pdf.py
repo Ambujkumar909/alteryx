@@ -352,4 +352,33 @@ S.run(T, 'importer decodes the destination path', lambda:
         b'</Properties></Node></Nodes></AlteryxDocument>')['nodes'][0]['config'],
       {'path': 'C:\\out\\r.xlsx', 'format': 'xlsx'})
 
+# ============================================ NUMBER FORMAT (Places/Postfix)
+# The .yxmd Table writes Places (decimals) and Postfix — NOT DecimalPlaces /
+# Suffix. Getting the attribute names wrong dropped all numeric formatting and
+# the report showed raw floats (507247.6) instead of the reference's 507,248.
+T = 'Table · number format'
+ET = __import__('xml.etree.ElementTree', fromlist=['X'])
+fcfg, _iss = yxmd._cfg_table(ET.fromstring(
+    '<Configuration><TableFields>'
+    '<Field name="Last Year" selected="True" Alignment="Right"/>'
+    '<Field name="This Year" selected="True" Alignment="Right" Places="0"/>'
+    '<Field name="Growth %" selected="True" Alignment="Right" Places="0" Postfix="%"/>'
+    '</TableFields></Configuration>'))
+bycol = {c['field']: c for c in fcfg['columns']}
+S.check(T, 'Places imports as decimals', bycol['This Year'].get('decimals'), '0')
+S.check(T, 'a formatted numeric column groups thousands', bycol['This Year'].get('thousands'), True)
+S.check(T, 'Postfix imports as suffix', bycol['Growth %'].get('suffix'), '%')
+
+# and the renderer applies it: right-aligned numeric defaults to grouped 0-dec,
+# explicit Places/Postfix honoured
+doc = html({'columns': [
+    {'field': 'Last Year', 'align': 'right'},
+    {'field': 'This Year', 'align': 'right', 'decimals': '0', 'thousands': True},
+    {'field': 'Growth %', 'align': 'right', 'decimals': '0', 'suffix': '%'}]})
+S.check(T, 'right-aligned money groups thousands (Last Year 359778 -> 359,778)',
+        '359,778' in doc, True)
+S.check(T, 'raw float does not leak into the report', '359778.0' in doc, False)
+S.check(T, 'a percent column gets its % postfix',
+        re.search(r'>\s*-?\d[\d,]*%\s*<', doc) is not None, True)
+
 sys.exit(1 if S.summary() else 0)

@@ -341,15 +341,21 @@ def _col_is_numeric(rows: list, col: str) -> bool:
 
 
 def _fmt_cell(v: Any, cc: dict) -> str:
-    """Per-column Dec. Places / Prefix / Suffix."""
+    """Per-column number format: Places (decimals), Prefix, Postfix.
+
+    Alteryx Report Table groups a numeric column with thousands separators; a
+    right-aligned numeric column with no explicit Places defaults to 0 decimals
+    (its 'General' rendering), which is why the reference letters show 507,248
+    rather than 507247.6. An explicit Places overrides that default."""
     if v is None:
         return ""
-    txt = str(v)
+    n = _num(v)
     dec = cc.get("decimals")
-    if dec not in (None, ""):
-        n = _num(v)
-        if n is not None:
-            txt = f"{n:,.{int(dec)}f}"
+    if n is not None and (dec not in (None, "") or str(cc.get("align")) == "right"):
+        d = int(dec) if dec not in (None, "") else 0
+        txt = f"{n:,.{d}f}"
+    else:
+        txt = str(v)
     return f"{cc.get('prefix') or ''}{txt}{cc.get('suffix') or ''}"
 
 
@@ -682,11 +688,16 @@ def build_snippet(node_id: str, workflow: dict, exec_sql: ExecFn, depth: int = 0
             groups: dict[str, list[dict]] = {}
             for r in rows:
                 groups.setdefault("(null)" if r.get(gby) is None else str(r.get(gby)), []).append(r)
+            # Alteryx 'Group By' splits the records into one table per group; it
+            # does NOT print the group KEY as a heading (the letter shows the
+            # dealer's name from a Report Text, never the raw Cust ID). Only label
+            # groups when there is more than one in this table.
             parts = [t]
+            multi = len(groups) > 1
             for gv in list(groups)[:100]:
                 grows = groups[gv]
-                parts.append(f'<h4 class="v-grp">{esc(gv)}</h4>'
-                             + one_table(cols, grows[:max_rows], len(grows) > max_rows))
+                label = f'<h4 class="v-grp">{esc(gv)}</h4>' if multi else ""
+                parts.append(label + one_table(cols, grows[:max_rows], len(grows) > max_rows))
             return f'<div class="v-tblwrap">{"".join(parts)}</div>'
 
         cols, rows = fetch(srcs[0], max_rows + 1)

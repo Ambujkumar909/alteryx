@@ -543,7 +543,11 @@ def build_snippet(node_id: str, workflow: dict, exec_sql: ExecFn, depth: int = 0
         logo = cfg.get("logo") or ""
         out = ""
         if date or logo:
-            img = f"<img src='{esc(logo)}' alt=''/>" if logo else ""
+            # Logo height is a tool setting (default matches the reference letters).
+            lh = str(cfg.get("logoHeight") or "").strip()
+            lh = (lh + "px") if lh.isdigit() else lh
+            lstyle = f" style='max-height:{esc(lh)}'" if lh else ""
+            img = f"<img src='{esc(logo)}' alt=''{lstyle}/>" if logo else ""
             out += (f'<div class="v-rpthdr"><div><h1>{hdr}</h1>'
                     f'{f"<div class=meta>{esc(date)}</div>" if date else ""}</div>{img}</div>')
         elif hdr:

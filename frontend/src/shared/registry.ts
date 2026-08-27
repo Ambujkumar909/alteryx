@@ -795,7 +795,8 @@ export const TOOLS: ToolMeta[] = [
     f('footer', 'Footer text', 'text'),
     // An imported Alteryx header macro carries a logo (a path on the author's
     // machine) and a date format; both are editable here after import.
-    f('logo', 'Logo', 'image', { help: 'Pick a PNG/JPG — it is embedded in the report and PDF.' }),
+    f('logo', 'Logo', 'image', { help: 'Pick a PNG/JPG — it is embedded in the report and PDF. Sits at the right of the header band, title on the left.' }),
+    f('logoHeight', 'Logo height', 'text', { placeholder: '74px (default)', help: 'e.g. 60px or 90px; width scales to keep the proportions.' }),
     f('dateFormat', 'Date format', 'text', { placeholder: '%B, %Y  →  August, 2026', help: 'Python strftime codes; blank hides the date.' }),
   ] }),
 

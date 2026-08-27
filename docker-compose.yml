@@ -13,6 +13,14 @@ services:
       - VELOCITY_DEV=1
       - VELOCITY_DB_URL=postgresql://velocity:velocity@db:5432/velocity
       - VELOCITY_LOGIN_RATE=500   # dev: the security suite does many logins; prod default is 30
+      # outbound email: OFF unless set to 1 in .env; SMTP creds also come from .env
+      - VELOCITY_ALLOW_EMAIL=${VELOCITY_ALLOW_EMAIL:-}
+      - VELOCITY_SMTP_HOST=${VELOCITY_SMTP_HOST:-}
+      - VELOCITY_SMTP_PORT=${VELOCITY_SMTP_PORT:-}
+      - VELOCITY_SMTP_USER=${VELOCITY_SMTP_USER:-}
+      - VELOCITY_SMTP_PASS=${VELOCITY_SMTP_PASS:-}
+      - VELOCITY_SMTP_ENCRYPTION=${VELOCITY_SMTP_ENCRYPTION:-}
+      - VELOCITY_SMTP_FROM=${VELOCITY_SMTP_FROM:-}
     depends_on:
       - db
     # lets the container reach services on the host machine (e.g. a local Postgres)

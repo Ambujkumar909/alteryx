@@ -250,7 +250,9 @@ function Field({
         <input
           id={field.key}
           className="v-input"
-          type="text"
+          // credentials (SMTP password etc.) are masked and never autofilled
+          type={/pass|secret|token/i.test(field.key) ? 'password' : 'text'}
+          autoComplete={/pass|secret|token/i.test(field.key) ? 'new-password' : undefined}
           value={String(value ?? '')}
           placeholder={field.placeholder}
           onChange={(e) => onChange(e.target.value)}

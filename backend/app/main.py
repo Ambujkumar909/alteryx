@@ -2854,14 +2854,18 @@ def email_report(req: EmailRequest, request: Request) -> dict[str, Any]:
     attach_fmt = (cfg.get("attachFormat") or "html").lower()
     attach_tpl = (cfg.get("attachName") or "").strip()
     cap = min(max(int(cfg.get("cap", 200) or 200), 1), 1000)
-    host = connectors._resolve_host((cfg.get("smtpHost") or "").strip())  # localhost -> host in Docker
+    # SMTP settings: the tool's fields, else the server's environment
+    # (VELOCITY_SMTP_HOST/PORT/USER/PASS/ENCRYPTION/FROM) — so credentials can
+    # live in .env on the server instead of inside a workflow file.
+    env = os.environ.get
+    host = connectors._resolve_host((cfg.get("smtpHost") or env("VELOCITY_SMTP_HOST", "")).strip())
     if not host and send:
-        raise HTTPException(400, "Set the SMTP server (smtpHost) on the Email tool.")
-    port = int(cfg.get("smtpPort") or 25)
-    user = (cfg.get("smtpUser") or "").strip()
-    pw = cfg.get("smtpPass") or ""
-    sender = (cfg.get("fromAddr") or user or "velocity@ddecor.local").strip()
-    enc = (cfg.get("encryption") or "none").lower()
+        raise HTTPException(400, "Set the SMTP server on the Email tool (or VELOCITY_SMTP_HOST on the server).")
+    port = int(cfg.get("smtpPort") or env("VELOCITY_SMTP_PORT", "") or 25)
+    user = (cfg.get("smtpUser") or env("VELOCITY_SMTP_USER", "")).strip()
+    pw = cfg.get("smtpPass") or env("VELOCITY_SMTP_PASS", "")
+    sender = (cfg.get("fromAddr") or env("VELOCITY_SMTP_FROM", "") or user or "velocity@ddecor.local").strip()
+    enc = (cfg.get("encryption") or env("VELOCITY_SMTP_ENCRYPTION", "") or "none").lower()
     addr_re = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
     # ---- compose every message (per group, or one) BEFORE touching SMTP ----

@@ -227,13 +227,26 @@ def _try_send(cfg):
                       {'workflow': w.json(), 'nodeId': e, 'dryRun': False})
 
 _hot = {**base, 'smtpHost': 'smtp.example.invalid', 'smtpPort': '25'}
-S.run(T, 'KILL SWITCH: dryRun=false + smtpHost still does not send', lambda:
-      _try_send(_hot).get('dryRun'), True,
-      'outbound email is off by default (VELOCITY_ALLOW_EMAIL)')
-S.run(T, 'KILL SWITCH: response flags email disabled', lambda:
-      _try_send(_hot).get('emailDisabled'), True)
-S.run(T, 'KILL SWITCH: nothing was sent', lambda:
-      _try_send(_hot).get('sent', 0), 0)
+_SENDS = not _mail(base).get('emailDisabled', True)     # VELOCITY_ALLOW_EMAIL=1 on this server?
+if not _SENDS:
+    S.run(T, 'KILL SWITCH: dryRun=false + smtpHost still does not send', lambda:
+          _try_send(_hot).get('dryRun'), True,
+          'outbound email is off by default (VELOCITY_ALLOW_EMAIL)')
+    S.run(T, 'KILL SWITCH: response flags email disabled', lambda:
+          _try_send(_hot).get('emailDisabled'), True)
+    S.run(T, 'KILL SWITCH: nothing was sent', lambda:
+          _try_send(_hot).get('sent', 0), 0)
+else:
+    # Sending is switched on for this server: the unresolvable host must fail
+    # cleanly at connection time, with nothing sent and a clear message.
+    def _hot_err():
+        try:
+            _try_send(_hot)
+            return 'sent?!'
+        except Exception as e:  # noqa: BLE001
+            return str(e)
+    S.run(T, 'SENDING ON: unresolvable SMTP host fails cleanly (400)', lambda:
+          '400' in _hot_err() and 'SMTP connection failed' in _hot_err(), True)
 
 # Map a recipient COLUMN in single mode -> one email to everyone in it
 # (Alteryx 'email the whole list'), invalid addresses skipped.

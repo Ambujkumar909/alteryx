@@ -2776,6 +2776,8 @@ def _column_attach_outbox(c: duckdb.DuckDBPyConnection, workflow: dict, node_id:
             continue
         cc_ok, _cc_bad = addrs(row.get(cc_field)) if cc_field else ([], [])
         bcc_ok, _bcc_bad = addrs(row.get(bcc_field)) if bcc_field else ([], [])
+        cc_ok += addrs(cfg.get("cc"))[0]          # fixed CC / BCC typed on the tool
+        bcc_ok += addrs(cfg.get("bcc"))[0]
         aval = row.get(attach_field)
         path = bundles.resolve(DATA_DIR, bid, aval)
         row_ext = dict(row)

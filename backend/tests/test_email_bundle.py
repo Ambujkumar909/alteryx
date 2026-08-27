@@ -129,7 +129,8 @@ T = 'compose (per record)'
 res, err = post_json('/api/report/email', {'workflow': wf({}), 'nodeId': 'em', 'dryRun': True})
 S.check(T, 'dry run ok', err, None)
 if res:
-    S.check(T, 'kill switch: emailDisabled', res['emailDisabled'], True)
+    S.check(T, 'a dry run never sends', res['dryRun'], True)
+    SERVER_SENDS = not res['emailDisabled']   # VELOCITY_ALLOW_EMAIL=1 on this server?
     S.check(T, 'counts', res['counts'], {'records': 8, 'ready': 5, 'missing': 1, 'invalid': 2})
     by = {r['row']: r for r in res['records']}
     S.check(T, 'exact name resolves', by[1]['attachment'], 'Mumbai_West_Beta Furnishings.pdf')
@@ -161,10 +162,15 @@ if res2:
 # ------------------------------------------------------------- gating --------
 T = 'gate'
 res3, err3 = post_json('/api/report/email', {'workflow': wf({'onMissing': 'block'}), 'nodeId': 'em', 'dryRun': False})
-# VELOCITY_ALLOW_EMAIL is unset on the test server: a "real" send is still a dry run,
-# and must still never open SMTP.
-S.check(T, 'with the kill switch on, a send request is a dry run', (res3 or {}).get('dryRun'), True)
-S.check(T, 'and reports the block condition (missing > 0)', (res3 or {}).get('counts', {}).get('missing'), 1)
+if SERVER_SENDS:
+    # sending is enabled on this server: a send with a missing file must be REFUSED
+    # before any SMTP contact (smtp.invalid.local would fail loudly otherwise)
+    S.check(T, 'sending enabled: missing file blocks the send (400)', (err3 or (0,))[0], 400)
+    S.check(T, 'and says so', 'no matching file' in (err3 or (0, ''))[1], True)
+else:
+    # kill switch on: a "real" send is still a dry run and never opens SMTP
+    S.check(T, 'with the kill switch on, a send request is a dry run', (res3 or {}).get('dryRun'), True)
+    S.check(T, 'and reports the block condition (missing > 0)', (res3 or {}).get('counts', {}).get('missing'), 1)
 
 T = 'config errors'
 _, e1 = post_json('/api/report/email', {'workflow': wf({'bundleId': ''}), 'nodeId': 'em', 'dryRun': True})
@@ -204,5 +210,28 @@ if resb:
 # ------------------------------------------------------------- cleanup -------
 for bid in (BID, big['id']):
     urllib.request.urlopen(urllib.request.Request(API + f'/api/bundles/{bid}', method='DELETE', headers=auth_headers()), timeout=60).read()
+
+# ------------------------------------------------------------- importer ------
+T = 'importer'
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+from app import yxmd                                                # noqa: E402
+_em = yxmd.convert(
+    b'<AlteryxDocument><Nodes><Node ToolID="5">'
+    b'<GuiSettings Plugin="AlteryxBasePluginsGui.Email.Email"/>'
+    b'<Properties><Configuration>'
+    b'<ToIsField value="True"/><To>To</To><CcIsField value="False"/><Cc/>'
+    b'<BccIsField value="True"/><Bcc>Bcc</Bcc><FromIsField value="False"/><From>hi-sales@ddecor.com</From>'
+    b'<SubjectIsField value="True"/><Subject>Subject</Subject><BodyIsField value="True"/><Body>Text</Body>'
+    b'<Attachments><Attachment><ValueIsField value="True"/><Value>Output Path</Value></Attachment></Attachments>'
+    b'</Configuration></Properties></Node></Nodes></AlteryxDocument>')['nodes'][0]['config']
+S.check(T, 'attachment-from-field -> column mode', _em.get('attachMode'), 'column')
+S.check(T, 'attachment column', _em.get('attachField'), 'Output Path')
+S.check(T, 'To column', _em.get('toField'), 'To')
+S.check(T, 'Bcc column', _em.get('bccField'), 'Bcc')
+S.check(T, 'no Cc', 'ccField' in _em or 'cc' in _em, False)
+S.check(T, 'subject template', _em.get('subject'), '[Subject]')
+S.check(T, 'from address', _em.get('fromAddr'), 'hi-sales@ddecor.com')
+S.check(T, 'one email per record', _em.get('perRecord'), True)
+S.check(T, 'explains the letters folder on the tool', bool(_em.get('importNotes')), True)
 
 S.summary()

@@ -758,7 +758,9 @@ export const TOOLS: ToolMeta[] = [
       help: 'Pick the column of email addresses. In "One email" mode the message '
         + 'goes to everyone in it; per record / per group it is that record\'s recipient.' }),
     f('ccField', 'CC column', 'column', { visibleWhen: (c) => c.attachMode === 'column' }),
+    f('cc', 'CC — fixed address(es)', 'text', { visibleWhen: (c) => c.attachMode === 'column', placeholder: 'optional, comma-separated — added to every email' }),
     f('bccField', 'BCC column', 'column', { visibleWhen: (c) => c.attachMode === 'column' }),
+    f('bcc', 'BCC — fixed address(es)', 'text', { visibleWhen: (c) => c.attachMode === 'column', placeholder: 'optional, comma-separated — added to every email' }),
     f('to', 'or type addresses', 'text', { visibleWhen: (c) => (c.mode ?? 'single') === 'single' && (c.attachMode ?? 'render') !== 'column', help: 'Comma-separated. Leave blank to use the recipient column.' }),
     f('subject', 'Subject', 'text', { help: 'Use [FieldName] to insert values, e.g. Performa — [Parent Name]' }),
     f('attachField', 'Attachment — file name column', 'column', { visibleWhen: (c) => c.attachMode === 'column',

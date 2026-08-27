@@ -603,25 +603,58 @@ def _cfg_arrange(c: ET.Element) -> tuple[dict, list[str]]:
 
 
 def _cfg_email(c: ET.Element) -> dict:
-    def field_or_lit(tag: str, flag: str) -> tuple[str, bool]:
-        return _txt(c.find(tag)), _bool(c.find(flag))
-    to, to_is_field = field_or_lit("To", "ToIsField")
-    subj, subj_is_field = field_or_lit("Subject", "SubjectIsField")
-    att = c.find("./Attachments/Attachment/Value")
+    """Alteryx Email tool. Every address/subject/body slot is either a literal or
+    a FIELD of the record (XIsField). Attachments too: 'Value is field' means the
+    file named in that column is attached — Designer read it off disk, Velocity
+    reads it from an uploaded letters folder — so that import lands in the
+    'file named in a column' mode, one email per record, pre-wired."""
+    def slot(tag: str, flag: str) -> tuple[str, bool]:
+        return _txt(c.find(tag)).strip(), _bool(c.find(flag))
+
+    to, to_f = slot("To", "ToIsField")
+    cc, cc_f = slot("Cc", "CcIsField")
+    bcc, bcc_f = slot("Bcc", "BccIsField")
+    subj, subj_f = slot("Subject", "SubjectIsField")
+    body, body_f = slot("Body", "BodyIsField")
+    frm, frm_f = slot("From", "FromIsField")
+    atts = [(_txt(a.find("Value")).strip(), _bool(a.find("ValueIsField")))
+            for a in c.findall("./Attachments/Attachment")]
+    atts = [a for a in atts if a[0]]
+    notes: list[str] = []
     cfg: dict[str, Any] = {
-        "mode": "pergroup" if to_is_field else "single",
-        "fromAddr": _txt(c.find("From")),
+        "fromAddr": "" if frm_f else frm,
         "smtpUser": _txt(c.find("UserName")),
-        "attachReport": att is not None,
-        "attachFormat": "pdf",
+        "subject": f"[{subj}]" if subj_f else subj,
     }
-    if to_is_field:
+    if frm_f:
+        notes.append(f"Designer took the From address from field {frm!r}; Velocity sends from one "
+                     f"address — set it in From (or VELOCITY_SMTP_FROM).")
+    if to_f:
         cfg["toField"] = to
-        cfg["groupBy"] = to        # one message per distinct recipient
     else:
         cfg["to"] = to
-    # A field-driven subject becomes a [Field] template, which Velocity substitutes.
-    cfg["subject"] = f"[{subj}]" if subj_is_field else subj
+    if cc:
+        cfg["ccField" if cc_f else "cc"] = cc
+    if bcc:
+        cfg["bccField" if bcc_f else "bcc"] = bcc
+    field_att = next((v for v, is_f in atts if is_f), None)
+    if field_att:
+        # attach the file named in a column -> letters folder + column, per record
+        cfg.update({"attachMode": "column", "attachField": field_att, "perRecord": True,
+                    "onMissing": "block", "mode": "pergroup" if to_f else "single"})
+        notes.append(f"Designer attached the file whose path is in {field_att!r} from disk. Upload that "
+                     f"folder of letters once (Letters folder) and Velocity attaches each record's file by name.")
+    else:
+        cfg.update({"attachMode": "render", "mode": "pergroup" if to_f else "single",
+                    "attachReport": bool(atts), "attachFormat": "pdf"})
+        if to_f:
+            cfg["groupBy"] = to        # one message per distinct recipient
+        for v, _f in atts:
+            notes.append(f"Designer attached the fixed file {v!r} from disk; Velocity attaches the rendered report instead.")
+    if body_f:
+        cfg["bodyField"] = body     # informational: the body is the Report Text wired in
+    if notes:
+        cfg["importNotes"] = notes
     return cfg
 
 

@@ -780,7 +780,15 @@ export const TOOLS: ToolMeta[] = [
     f('smtpUser', 'Username (optional)', 'text', { group: 'SMTP' }), f('smtpPass', 'Password', 'text', { group: 'SMTP' }),
     f('fromAddr', 'From address', 'text', { group: 'SMTP' }),
   ] }),
-  t({ toolId: 'velocity.image', name: 'Image', category: 'reporting', icon: 'Image', blurb: 'Embed an image in a report.', inputs: [IN('input', 'In', 'optional')], outputs: [OUT()], capabilities: [], config: [f('src', 'Image URL', 'text'), f('caption', 'Caption', 'text')] }),
+  t({ toolId: 'velocity.image', name: 'Image', category: 'reporting', icon: 'Image', blurb: 'Embed a picture (logo, signature, stamp) in a report or email.', inputs: [IN('input', 'In', 'optional')], outputs: [OUT()], capabilities: [], config: [
+    // Picked from disk and embedded inline (data URL) so the PDF engine sees the
+    // same bytes as the preview — a web URL is unreachable from the renderer.
+    f('src', 'Picture', 'image', { help: 'PNG / JPG / SVG. Browse… once; it travels inside the workflow.' }),
+    f('width', 'Width', 'text', { placeholder: 'e.g. 180px or 40%', help: 'Blank = natural size (capped to the page width).' }),
+    f('maxHeight', 'Max height', 'text', { placeholder: 'e.g. 60px' }),
+    f('align', 'Align', 'select', { default: 'left', options: [{ value: 'left', label: 'Left' }, { value: 'center', label: 'Center' }, { value: 'right', label: 'Right' }] }),
+    f('caption', 'Caption', 'text'),
+  ] }),
   t({ toolId: 'velocity.textbox', name: 'Report Text', category: 'reporting', icon: 'Type', blurb: 'Text snippet — embed data with [FieldName] placeholders (connect an input).', inputs: [IN('input', 'In', 'optional')], outputs: [OUT()], capabilities: [], config: [f('text', 'Text', 'textarea', { placeholder: 'Dear [Customer Name],\nYour total sale this year is [Total Sale]…' })] }),
   t({ toolId: 'velocity.headerfooter', name: 'Header / Footer', category: 'reporting', icon: 'PanelTop', blurb: 'Wrap the report with a header and footer.', inputs: [IN()], outputs: [OUT()], capabilities: [], config: [
     f('header', 'Header text', 'text'),

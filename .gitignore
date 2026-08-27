@@ -45,3 +45,6 @@ Thumbs.db
 Screenshot*.png
 image.png
 /build/
+
+# generated dealer letters (real customer documents) — never publish
+/report/

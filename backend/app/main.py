@@ -5,6 +5,7 @@ it as a DuckDB view, and serves windowed previews + fused-SQL workflow runs.
 Handles 100M+ rows out-of-core (DuckDB spills to disk; never OOMs).
 """
 from __future__ import annotations
+import html
 import json
 import os
 import re
@@ -17,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import duckdb
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -26,6 +27,7 @@ from .vel import vel_to_sql
 from .vel import VelError
 from .udfs import register_udfs
 from . import connectors
+from . import bundles
 
 DATA_DIR = Path(os.environ.get("VELOCITY_DATA", Path(__file__).parent / "data"))
 PARQUET_DIR = DATA_DIR / "parquet"
@@ -2398,6 +2400,145 @@ def _pdf_batch(htmls: list) -> list:
         return [_html_to_pdf(h) for h in htmls]
 
 
+def _compose_grouped(c: duckdb.DuckDBPyConnection, workflow: dict, node_id: str, gby: str,
+                     title0: str, page: dict, limit_docs: int = 0) -> tuple:
+    """One HTML document per group value (Alteryx "separate reports"). Returns
+    (docs, total group count); limit_docs > 0 builds only the first N (preview).
+    Shared by /api/render and the letters-bundle builder."""
+    from . import report
+    # One report per group, Alteryx-style. Real dealer batches run into the
+    # hundreds (the Performa workbook has ~700), so the ceiling is generous;
+    # it only guards against grouping on an unintended high-cardinality key.
+    compile_cache: dict = {}   # base compile is identical across groups
+    part_store: dict = {}      # each data node executed once, split by group
+    groups = _report_groups(c, workflow, node_id, gby, cap=5000,
+                            cache=compile_cache, store=part_store)
+    group_count = len(groups)
+    if limit_docs and limit_docs > 0:
+        groups = groups[:limit_docs]     # preview: the first document only
+    docs = []
+    dn = report.data_nodes(node_id, workflow)
+    stream_node = dn[0] if dn else None   # the Render tool's incoming records
+    for gv in groups:
+        label = "(null)" if gv is None else str(gv)
+        title = f"{title0 or 'Velocity Report'} — {label}"
+        html_g = report.render_document(
+            node_id, workflow,
+            _report_exec(c, workflow, gby, gv, cache=compile_cache,
+                         store=part_store, stream=stream_node),
+            title, page)
+        docs.append({"group": label, "name": _safe_filename(label, "html"), "html": html_g})
+    return docs, group_count
+
+
+
+# ------------------------------------------------------------ letters bundles
+class BundleFromRender(BaseModel):
+    workflow: dict
+    nodeId: str
+    title: str = ""
+    name: str = ""
+
+
+def _bundle_ids_visible(user: dict) -> "list[str]":
+    allowed = security.visible_datasets(user)
+    return [b for b in bundles.list_all(DATA_DIR) if allowed is None or b in allowed]
+
+
+@app.get("/api/bundles")
+def list_bundles(request: Request) -> list[dict]:
+    out = []
+    for bid in _bundle_ids_visible(_user(request)):
+        try:
+            out.append(bundles.summary(DATA_DIR, bid))
+        except KeyError:
+            continue
+    return sorted(out, key=lambda b: b["name"].lower())
+
+
+@app.post("/api/bundles")
+async def upload_bundle(request: Request, files: list[UploadFile] = File(...),
+                        bid: str = Form(""), name: str = Form("")) -> dict:
+    """Upload a letters folder: many files at once (the browser sends a folder as
+    individual files, in chunks for large folders — pass `bid` to keep adding to
+    the same bundle) or a single .zip which is expanded server-side."""
+    user = _user(request)
+    created = False
+    if bid:
+        if not security.DSID_RE.match(bid):
+            raise HTTPException(400, "Bad bundle id")
+        security.assert_dataset_access(bid, user)
+    else:
+        bid, created = bundles.new_id(), True
+    if not name:
+        first = files[0].filename or "Letters"
+        name = first.rsplit(".", 1)[0] if (len(files) == 1 and first.lower().endswith(".zip")) else "Letters"
+    try:
+        info = bundles.add_files(DATA_DIR, bid, name[:120], [(f.filename or "file", f.file) for f in files])
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    if created:
+        security.record_dataset(bid, user, info["name"])
+    security.audit("bundle.uploaded", user, {"bid": bid, "files": info["files"], "bytes": info["bytes"]}, request)
+    return info
+
+
+@app.get("/api/bundles/{bid}")
+def get_bundle(bid: str, request: Request) -> dict:
+    security.assert_dataset_access(bid, _user(request))
+    try:
+        return bundles.summary(DATA_DIR, bid)
+    except KeyError:
+        raise HTTPException(404, "Unknown bundle") from None
+
+
+@app.delete("/api/bundles/{bid}")
+def delete_bundle(bid: str, request: Request) -> dict:
+    security.assert_dataset_access(bid, _user(request))
+    security.audit("bundle.deleted", _user(request), {"bid": bid}, request)
+    return {"ok": bundles.delete(DATA_DIR, bid)}
+
+
+@app.post("/api/bundles/from-render")
+def bundle_from_render(req: BundleFromRender, request: Request) -> dict:
+    """Build a letters bundle from this workflow's Render tool: every grouped
+    document rendered to PDF (process pool) and stored server-side, so the Email
+    tool can attach them by name without a download/re-upload round trip."""
+    user = _user(request)
+    security.assert_workflow_access(req.workflow, user)
+    from . import report
+    nodes = {n["id"]: n for n in req.workflow.get("nodes", [])}
+    node_cfg = (nodes.get(req.nodeId) or {}).get("config") or {}
+    if (nodes.get(req.nodeId) or {}).get("toolId") != "velocity.render":
+        raise HTTPException(400, "Pick a Render tool.")
+    gby = str(node_cfg.get("groupBy") or "").strip()
+    c = con()
+    register_views(c, _wf_ids(req.workflow))
+    try:
+        register_makegroups(c, req.workflow)
+        register_indb(c, req.workflow, req.nodeId)
+        register_predictive(c, req.workflow, req.nodeId)
+        if gby:
+            docs, _n = _compose_grouped(c, req.workflow, req.nodeId, gby, req.title, node_cfg, 0)
+        else:
+            html_doc = report.render_document(req.nodeId, req.workflow, _report_exec(c, req.workflow), req.title, node_cfg)
+            docs = [{"group": req.title or "report", "name": _safe_filename(req.title or "report", "html"), "html": html_doc}]
+    except (CompileError, VelError) as e:
+        raise HTTPException(400, str(e)) from e
+    finally:
+        c.close()
+    pdfs = _pdf_batch([d["html"] for d in docs])
+    items = []
+    for d, pdf in zip(docs, pdfs):
+        base = d["name"].rsplit(".", 1)[0]
+        items.append((base + ".pdf", pdf) if pdf else (base + ".html", d["html"].encode("utf-8")))
+    bid = bundles.new_id()
+    info = bundles.add_files(DATA_DIR, bid, (req.name or f"Rendered: {req.title or 'report'}")[:120], items)
+    security.record_dataset(bid, user, info["name"])
+    security.audit("bundle.rendered", user, {"bid": bid, "files": info["files"]}, request)
+    return info
+
+
 @app.post("/api/render")
 def render_report(req: RenderRequest, request: Request):
     security.assert_workflow_access(req.workflow, _user(request))
@@ -2423,28 +2564,7 @@ def render_report(req: RenderRequest, request: Request):
         if not gby:
             html_doc = report.render_document(req.nodeId, req.workflow, _report_exec(c, req.workflow), req.title, page)
         else:
-            # One report per group, Alteryx-style. Real dealer batches run into the
-            # hundreds (the Performa workbook has ~700), so the ceiling is generous;
-            # it only guards against grouping on an unintended high-cardinality key.
-            compile_cache: dict = {}   # base compile is identical across groups
-            part_store: dict = {}      # each data node executed once, split by group
-            groups = _report_groups(c, req.workflow, req.nodeId, gby, cap=5000,
-                                    cache=compile_cache, store=part_store)
-            group_count = len(groups)
-            if req.limitDocs and req.limitDocs > 0:
-                groups = groups[:req.limitDocs]     # preview: the first document only
-            docs = []
-            dn = report.data_nodes(req.nodeId, req.workflow)
-            stream_node = dn[0] if dn else None   # the Render tool's incoming records
-            for gv in groups:
-                label = "(null)" if gv is None else str(gv)
-                title = f"{req.title or 'Velocity Report'} — {label}"
-                html_g = report.render_document(
-                    req.nodeId, req.workflow,
-                    _report_exec(c, req.workflow, gby, gv, cache=compile_cache,
-                                 store=part_store, stream=stream_node),
-                    title, page)
-                docs.append({"group": label, "name": _safe_filename(label, "html"), "html": html_g})
+            docs, group_count = _compose_grouped(c, req.workflow, req.nodeId, gby, req.title, page, req.limitDocs)
     except (CompileError, VelError) as e:
         raise HTTPException(400, str(e)) from e
     except Exception as e:  # noqa: BLE001
@@ -2534,6 +2654,159 @@ def chart_svg(req: RenderRequest, request: Request) -> dict[str, Any]:
     return {"svg": svg_chart({**cfg, "x": str(x), "y": str(y)}, rows), "points": len(rows)}
 
 
+
+_ADDR_SPLIT = re.compile(r"[;,]")
+
+
+def _column_attach_outbox(c: duckdb.DuckDBPyConnection, workflow: dict, node_id: str, cfg: dict,
+                          subject_tpl: str, addr_re: "re.Pattern[str]") -> tuple:
+    """Alteryx 'attachment from a field': one email per record (or per address),
+    body = the Report Text upstream with [Field] filled from the record, attachment
+    = the file named in a column, fetched from a letters bundle.
+
+    Built for volume: ONE SQL pass over just the columns the mail needs, the body
+    rendered ONCE as a template and substituted per record, and each attachment
+    resolved by an O(1) index lookup — 10,000 records compose in seconds.
+    Returns (outbox, skipped, info) where info carries per-record status for the
+    preview and the counts the Send button is gated on."""
+    from . import report
+    bid = str(cfg.get("bundleId") or "").strip()
+    attach_field = str(cfg.get("attachField") or "").strip()
+    to_field = str(cfg.get("toField") or "").strip()
+    cc_field = str(cfg.get("ccField") or "").strip()
+    bcc_field = str(cfg.get("bccField") or "").strip()
+    per_record = cfg.get("perRecord", True) is not False
+    if not to_field:
+        raise HTTPException(400, "Set the To column (the column holding each record's address).")
+    if not attach_field:
+        raise HTTPException(400, "Set the Attachment column (the column naming each record's file).")
+    if not bid:
+        raise HTTPException(400, "Pick the letters folder (upload it once, or build it from this workflow's Render tool).")
+    try:
+        binfo = bundles.summary(DATA_DIR, bid)
+    except KeyError:
+        raise HTTPException(404, "That letters folder no longer exists — upload it again.") from None
+    # The records are whatever feeds the Email tool: follow its input back through
+    # report tools (a Report Text or Layout passes the record straight through,
+    # adding only a snippet field) to the first data-bearing node. This is NOT
+    # data_nodes(): that helper looks for snippet SOURCES and would walk past a
+    # Formula sitting downstream of the report chain — exactly where a Designer
+    # workflow computes the attachment name.
+    nmap = {n["id"]: n for n in workflow.get("nodes", [])}
+    edges = workflow.get("edges", [])
+
+    def stream_of(nid: str, depth: int = 0) -> "tuple | None":
+        ins = [e for e in edges if e["target"] == nid]
+        if not ins or depth > 40:
+            return None
+        src, anchor = ins[0]["source"], ins[0].get("sourceAnchor") or "output"
+        if (nmap.get(src) or {}).get("toolId") in report.REPORT_TOOLS:
+            return stream_of(src, depth + 1)
+        return (src, anchor)
+
+    st = stream_of(node_id)
+    if st is None:
+        raise HTTPException(400, "The Email tool has no input records.")
+    sn, sa = st
+    probe = _make_probe(c)
+    resolve = lambda s_: view_name(s_.replace("upload:", ""))     # noqa: E731
+    sql = compile_workflow(workflow, sn, sa, resolve, probe=probe)
+    cols0 = [m["name"] for m in probe(sql)]
+    for f, what in ((to_field, "To"), (attach_field, "Attachment")):
+        if f not in cols0:
+            raise HTTPException(400, f"{what} column {f!r} is not in the incoming records.")
+
+    # Body rendered ONCE with every field left as its own [Field] token, then
+    # filled per record in Python. Column names are HTML-escaped inside markup,
+    # so the per-record row also answers to the escaped spelling.
+    token_row = {k: f"[{k}]" for k in cols0}
+
+    def token_exec(nid: str, anchor: str, limit: int):
+        return cols0, [dict(token_row)]
+    token_exec.unscoped = token_exec  # type: ignore[attr-defined]
+    # The body is the Report Text (or Layout) wired DIRECTLY into the Email tool —
+    # Alteryx's "Body: from field". Rendering the whole chain would drag the entire
+    # letter in through the Formula that names the attachment.
+    direct = [e["source"] for e in edges if e["target"] == node_id]
+    parts = [report.build_snippet(d, workflow, token_exec, solo=True) for d in direct
+             if (nmap.get(d) or {}).get("toolId") in report.REPORT_TOOLS]
+    body_inner = "".join(parts) or "<p>Please find the attached report.</p>"
+    body_tpl = ("<!doctype html><html><head><meta charset='utf-8'><style>"
+                "body{font-family:Barlow,Inter,'Segoe UI',Arial,sans-serif;color:#000;font-size:13px;line-height:1.45}"
+                ".v-text p{margin:0}</style></head><body>" + body_inner + "</body></html>")
+
+    # Only the columns the mail actually uses travel from the engine.
+    need = {to_field, attach_field} | {f for f in (cc_field, bcc_field) if f}
+    for m in re.finditer(r"\[([^\[\]]+)\]", subject_tpl + body_tpl):
+        k = html.unescape(m.group(1))
+        k = k if k in cols0 else k.rsplit(":", 1)[0]
+        if k in cols0:
+            need.add(k)
+    cap = min(max(int(cfg.get("cap", 10000) or 10000), 1), 50000)
+    sel = ", ".join('"' + k.replace('"', '""') + '"' for k in cols0 if k in need)
+    arr = c.execute(f"SELECT {sel} FROM ({sql}) _m LIMIT {cap + 1}").arrow()
+    cols = [f.name for f in arr.schema]
+    data = {f.name: arr.column(i).to_pylist() for i, f in enumerate(arr.schema)}
+    nrows = arr.num_rows
+    if nrows > cap:
+        raise HTTPException(400, f"More than {cap} records; raise 'Max emails per run' on the Email tool if intended.")
+
+    def addrs(v: Any) -> tuple:
+        good, bad = [], []
+        for a in _ADDR_SPLIT.split(str(v or "")):
+            a = a.strip()
+            if not a:
+                continue
+            (good if addr_re.match(a) else bad).append(a)
+        return good, bad
+
+    outbox: list[dict] = []
+    skipped: list[dict] = []
+    records: list[dict] = []
+    missing: list[dict] = []
+    by_addr: dict[str, dict] = {}
+    for i in range(nrows):
+        row = {k: _jsonable(data[k][i]) for k in cols}
+        label = str(i + 1)
+        to_ok, _to_bad = addrs(row.get(to_field))
+        if not to_ok:
+            skipped.append({"group": label, "reason": f"invalid or missing address in {to_field!r}: {str(row.get(to_field) or '')[:60]!r}"})
+            records.append({"row": i + 1, "to": str(row.get(to_field) or ""), "subject": "",
+                            "attachment": str(row.get(attach_field) or ""), "status": "invalid"})
+            continue
+        cc_ok, _cc_bad = addrs(row.get(cc_field)) if cc_field else ([], [])
+        bcc_ok, _bcc_bad = addrs(row.get(bcc_field)) if bcc_field else ([], [])
+        aval = row.get(attach_field)
+        path = bundles.resolve(DATA_DIR, bid, aval)
+        row_ext = dict(row)
+        row_ext.update({html.escape(k): v for k, v in row.items()})
+        subject = report.substitute(subject_tpl, row)
+        if path is None:
+            missing.append({"row": i + 1, "to": ", ".join(to_ok), "attachment": str(aval or "")})
+            records.append({"row": i + 1, "to": ", ".join(to_ok), "subject": subject,
+                            "attachment": str(aval or ""), "status": "missing"})
+            continue
+        att = {"name": path.name, "path": str(path), "type": path.suffix.lstrip(".").lower() or "bin"}
+        records.append({"row": i + 1, "to": ", ".join(to_ok), "subject": subject, "attachment": path.name, "status": "ready"})
+        key = ", ".join(to_ok).lower()
+        if not per_record and key in by_addr:
+            ex = by_addr[key]
+            if att["path"] not in {a["path"] for a in ex["attachments"]}:
+                ex["attachments"].append(att)
+            continue
+        item = {"group": label, "to": ", ".join(to_ok), "cc": ", ".join(cc_ok), "bcc": ", ".join(bcc_ok),
+                "subject": subject, "html": report.substitute(body_tpl, row_ext, escape=True),
+                "attach_name": att["name"], "attach_bytes": b"", "attach_type": att["type"],
+                "attachments": [att]}
+        outbox.append(item)
+        by_addr.setdefault(key, item)
+    info = {"attachMode": "column", "bundle": binfo,
+            "counts": {"records": nrows, "ready": len(outbox), "missing": len(missing), "invalid": len(skipped)},
+            "records": records[:2000], "missing": missing[:500],
+            "bodyPreview": outbox[0]["html"] if outbox else body_tpl}
+    return outbox, skipped, info
+
+
 class EmailRequest(BaseModel):
     workflow: dict
     nodeId: str
@@ -2594,13 +2867,20 @@ def email_report(req: EmailRequest, request: Request) -> dict[str, Any]:
     # ---- compose every message (per group, or one) BEFORE touching SMTP ----
     outbox: list[dict] = []   # {group, to, subject, html, attach_name, attach_bytes, attach_type}
     skipped: list[dict] = []
+    colinfo: "dict | None" = None
+    attach_mode = str(cfg.get("attachMode") or "render").lower()
     c = con()
     register_views(c, _wf_ids(req.workflow))
     try:
         register_makegroups(c, req.workflow)
         register_indb(c, req.workflow, req.nodeId)
         register_predictive(c, req.workflow, req.nodeId)
-        if mode == "pergroup":
+        if attach_mode == "column":
+            outbox, skipped, colinfo = _column_attach_outbox(c, req.workflow, req.nodeId, cfg, subject_tpl, addr_re)
+            if send and colinfo["counts"]["missing"] and str(cfg.get("onMissing") or "block") != "skip":
+                raise HTTPException(400, f"{colinfo['counts']['missing']} record(s) have no matching file in the "
+                                         "letters folder. Fix the names, or set 'If a file is missing' to 'skip those records'.")
+        elif mode == "pergroup":
             if not gby:
                 raise HTTPException(400, "Per-group email: set the Group by field.")
             if not to_field:
@@ -2686,8 +2966,8 @@ def email_report(req: EmailRequest, request: Request) -> dict[str, Any]:
                           if not email_enabled else "dry run requested",
                 "wouldSend": len(outbox),
                 "recipients": [{"group": m["group"], "to": m["to"], "subject": m["subject"],
-                                "attachment": m["attach_name"]} for m in outbox],
-                "skipped": skipped}
+                                "attachment": m["attach_name"]} for m in outbox[:5000]],
+                "skipped": skipped[:2000], **(colinfo or {})}
 
     # ---- one SMTP session for the whole batch ----
     sent: list[dict] = []
@@ -2704,20 +2984,42 @@ def email_report(req: EmailRequest, request: Request) -> dict[str, Any]:
             smtp.starttls()
         if user:
             smtp.login(user, pw)
+        def _connect():
+            sm = smtplib.SMTP_SSL(host, port, timeout=30) if enc in ("ssl", "ssl/tls") else smtplib.SMTP(host, port, timeout=30)
+            if enc == "starttls":
+                sm.starttls()
+            if user:
+                sm.login(user, pw)
+            return sm
+
         for m in outbox:
             msg = MIMEMultipart("mixed")
             msg["Subject"], msg["From"], msg["To"] = m["subject"], sender, m["to"]
+            if m.get("cc"):
+                msg["Cc"] = m["cc"]
             alt = MIMEMultipart("alternative")
             alt.attach(MIMEText("This report is best viewed in an HTML-capable client.", "plain"))
             alt.attach(MIMEText(m["html"], "html"))
             msg.attach(alt)
-            if m["attach_bytes"]:
-                part = MIMEApplication(m["attach_bytes"],
-                                       _subtype="pdf" if m["attach_type"] == "pdf" else "octet-stream")
-                part.add_header("Content-Disposition", "attachment", filename=m["attach_name"])
+            atts = m.get("attachments") or ([{"name": m["attach_name"], "bytes": m["attach_bytes"], "type": m["attach_type"]}]
+                                            if m.get("attach_bytes") else [])
+            for a in atts:
+                data = a.get("bytes") or (Path(a["path"]).read_bytes() if a.get("path") else b"")
+                if not data:
+                    continue
+                sub = {"pdf": "pdf",
+                       "xlsx": "vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                       "docx": "vnd.openxmlformats-officedocument.wordprocessingml.document"}.get(a.get("type", ""), "octet-stream")
+                part = MIMEApplication(data, _subtype=sub)
+                part.add_header("Content-Disposition", "attachment", filename=a["name"])
                 msg.attach(part)
+            rcpts = [x.strip() for f in ("to", "cc", "bcc") for x in str(m.get(f) or "").split(",") if x.strip()]
             try:
-                smtp.sendmail(sender, [a.strip() for a in m["to"].split(",") if a.strip()], msg.as_string())
+                try:
+                    smtp.sendmail(sender, rcpts, msg.as_string())
+                except smtplib.SMTPServerDisconnected:
+                    smtp = _connect()          # long batches outlive idle windows: reconnect once
+                    smtp.sendmail(sender, rcpts, msg.as_string())
                 sent.append({"group": m["group"], "to": m["to"], "subject": m["subject"]})
             except Exception as e:  # noqa: BLE001 - keep sending the rest of the batch
                 errors.append({"group": m["group"], "to": m["to"], "error": str(e)[:200]})

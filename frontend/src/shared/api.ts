@@ -409,11 +409,87 @@ export async function chartSvg(workflow: unknown, nodeId: string): Promise<{ svg
 export interface EmailResult {
   ok: boolean;
   dryRun?: boolean;
+  emailDisabled?: boolean;
   wouldSend?: number;
   sent?: number;
   recipients?: { group: string; to: string; subject: string; attachment?: string }[];
   skipped?: { group: string; reason: string }[];
   errors?: { group: string; to: string; error: string }[];
+  // 'attachment from a column' mode: per-record status for the preview
+  attachMode?: 'column';
+  bundle?: BundleInfo;
+  counts?: { records: number; ready: number; missing: number; invalid: number };
+  records?: { row: number; to: string; subject: string; attachment: string; status: 'ready' | 'missing' | 'invalid' }[];
+  missing?: { row: number; to: string; attachment: string }[];
+  bodyPreview?: string;
+}
+
+/** A letters bundle: a folder of ready-made files the Email tool attaches by name. */
+export interface BundleInfo {
+  id: string;
+  name: string;
+  files: number;
+  bytes: number;
+  sample?: string[];
+}
+
+export async function listBundles(): Promise<BundleInfo[]> {
+  const res = await fetch(`${BASE}/api/bundles`);
+  if (!res.ok) throw new Error(`Could not list letter folders (${res.status})`);
+  return res.json();
+}
+
+export async function getBundle(id: string): Promise<BundleInfo> {
+  const res = await fetch(`${BASE}/api/bundles/${encodeURIComponent(id)}`);
+  if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail ?? `Bundle not found (${res.status})`);
+  return res.json();
+}
+
+/** Upload a folder of letters (or a .zip). Large folders go up in chunks of
+ *  files, all landing in the same bundle; progress reports files done / total. */
+export async function uploadBundle(
+  files: File[],
+  onProgress?: (done: number, total: number) => void,
+  name?: string,
+): Promise<BundleInfo> {
+  const CHUNK_BYTES = 64 * 1024 * 1024;
+  const CHUNK_FILES = 200;
+  let bid = '';
+  let info: BundleInfo | null = null;
+  let done = 0;
+  let i = 0;
+  while (i < files.length) {
+    const part: File[] = [];
+    let bytes = 0;
+    while (i < files.length && part.length < CHUNK_FILES && (part.length === 0 || bytes + files[i]!.size <= CHUNK_BYTES)) {
+      bytes += files[i]!.size;
+      part.push(files[i]!);
+      i++;
+    }
+    const fd = new FormData();
+    for (const f of part) fd.append('files', f, f.name);
+    if (bid) fd.append('bid', bid);
+    if (name) fd.append('name', name);
+    const res = await fetch(`${BASE}/api/bundles`, { method: 'POST', body: fd });
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail ?? `Upload failed (${res.status})`);
+    info = (await res.json()) as BundleInfo;
+    bid = info.id;
+    done += part.length;
+    onProgress?.(done, files.length);
+  }
+  if (!info) throw new Error('No files selected.');
+  return info;
+}
+
+/** Build a letters bundle from this workflow's Render tool (one PDF per group). */
+export async function bundleFromRender(workflow: unknown, nodeId: string, title: string, name?: string): Promise<BundleInfo> {
+  const res = await fetch(`${BASE}/api/bundles/from-render`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ workflow, nodeId, title, name: name ?? '' }),
+  });
+  if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail ?? `Render failed (${res.status})`);
+  return res.json();
 }
 
 export async function emailReport(workflow: unknown, nodeId: string, dryRun = false): Promise<EmailResult> {

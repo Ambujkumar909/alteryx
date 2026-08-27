@@ -745,17 +745,34 @@ export const TOOLS: ToolMeta[] = [
     f('outputName', 'Download file name', 'text', { placeholder: 'report.pdf', help: 'Reports download in the browser (grouped: a zip, one file per group). Designer\'s output folder does not apply here.' }),
   ] }),
   t({ toolId: 'velocity.emailsend', name: 'Email', category: 'reporting', icon: 'Send', blurb: 'Email the report — one message, or one per group with personalized subject + attachment.', inputs: [IN()], outputs: [], capabilities: [], config: [
-    f('mode', 'Send', 'select', { default: 'single', options: [{ value: 'single', label: 'One email (to a list)' }, { value: 'perGroup', label: 'One email per group (mail merge)' }] }),
-    f('groupBy', 'Group by', 'column', { visibleWhen: (c) => c.mode === 'perGroup', help: 'One email per value of this column.' }),
+    // Alteryx's Email tool has two attachment sources: the report this chain
+    // renders, or a file NAMED IN A FIELD (Designer read it off disk; here it comes
+    // from an uploaded letters folder). The second is one email per record.
+    f('attachMode', 'Attachment', 'select', { default: 'render', options: [
+      { value: 'render', label: 'The rendered report' },
+      { value: 'column', label: 'A file named in a column (from your letters folder)' },
+    ] }),
+    f('mode', 'Send', 'select', { default: 'single', visibleWhen: (c) => (c.attachMode ?? 'render') !== 'column', options: [{ value: 'single', label: 'One email (to a list)' }, { value: 'perGroup', label: 'One email per group (mail merge)' }] }),
+    f('groupBy', 'Group by', 'column', { visibleWhen: (c) => c.mode === 'perGroup' && (c.attachMode ?? 'render') !== 'column', help: 'One email per value of this column.' }),
     f('toField', 'To — recipient column', 'column', {
       help: 'Pick the column of email addresses. In "One email" mode the message '
-        + 'goes to everyone in it; in mail-merge mode it is each group\'s recipient.' }),
-    f('to', 'or type addresses', 'text', { visibleWhen: (c) => (c.mode ?? 'single') === 'single', help: 'Comma-separated. Leave blank to use the recipient column.' }),
+        + 'goes to everyone in it; per record / per group it is that record\'s recipient.' }),
+    f('ccField', 'CC column', 'column', { visibleWhen: (c) => c.attachMode === 'column' }),
+    f('bccField', 'BCC column', 'column', { visibleWhen: (c) => c.attachMode === 'column' }),
+    f('to', 'or type addresses', 'text', { visibleWhen: (c) => (c.mode ?? 'single') === 'single' && (c.attachMode ?? 'render') !== 'column', help: 'Comma-separated. Leave blank to use the recipient column.' }),
     f('subject', 'Subject', 'text', { help: 'Use [FieldName] to insert values, e.g. Performa — [Parent Name]' }),
-    f('attachReport', 'Attach the report', 'bool', { default: false, visibleWhen: (c) => c.mode === 'perGroup' }),
-    f('attachFormat', 'Attachment format', 'select', { default: 'html', options: [{ value: 'html', label: 'HTML (self-contained)' }, { value: 'pdf', label: 'PDF' }], visibleWhen: (c) => c.attachReport === true }),
-    f('attachName', 'Attachment name', 'text', { visibleWhen: (c) => c.attachReport === true, help: 'Supports [FieldName]; empty = group value.' }),
-    f('cap', 'Max emails per run', 'number', { default: 200, min: 1, max: 1000, visibleWhen: (c) => c.mode === 'perGroup' }),
+    f('attachField', 'Attachment — file name column', 'column', { visibleWhen: (c) => c.attachMode === 'column',
+      help: 'The column holding each record\'s file name or path (folders are ignored; "Out.pdf", "Out" and "C:\\…\\Out.pdf" all match Out.pdf).' }),
+    f('perRecord', 'One email per record', 'bool', { default: true, visibleWhen: (c) => c.attachMode === 'column',
+      help: 'Off = one email per address with all of that address\'s files attached.' }),
+    f('onMissing', 'If a file is missing', 'select', { default: 'block', visibleWhen: (c) => c.attachMode === 'column', options: [
+      { value: 'block', label: 'Do not send anything (fix first)' },
+      { value: 'skip', label: 'Skip those records, send the rest' },
+    ] }),
+    f('attachReport', 'Attach the report', 'bool', { default: false, visibleWhen: (c) => c.mode === 'perGroup' && (c.attachMode ?? 'render') !== 'column' }),
+    f('attachFormat', 'Attachment format', 'select', { default: 'html', options: [{ value: 'html', label: 'HTML (self-contained)' }, { value: 'pdf', label: 'PDF' }], visibleWhen: (c) => c.attachReport === true && (c.attachMode ?? 'render') !== 'column' }),
+    f('attachName', 'Attachment name', 'text', { visibleWhen: (c) => c.attachReport === true && (c.attachMode ?? 'render') !== 'column', help: 'Supports [FieldName]; empty = group value.' }),
+    f('cap', 'Max emails per run', 'number', { default: 200, min: 1, max: 50000, visibleWhen: (c) => c.mode === 'perGroup' || c.attachMode === 'column' }),
     f('smtpHost', 'SMTP server', 'text', { group: 'SMTP' }), f('smtpPort', 'Port', 'number', { default: 25, group: 'SMTP' }),
     f('encryption', 'Encryption', 'select', { default: 'none', options: [{ value: 'none', label: 'None' }, { value: 'starttls', label: 'STARTTLS (587)' }, { value: 'ssl', label: 'SSL/TLS (465)' }], group: 'SMTP' }),
     f('smtpUser', 'Username (optional)', 'text', { group: 'SMTP' }), f('smtpPass', 'Password', 'text', { group: 'SMTP' }),

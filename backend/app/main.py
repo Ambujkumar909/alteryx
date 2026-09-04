@@ -2121,7 +2121,9 @@ def _report_exec(c: duckdb.DuckDBPyConnection, workflow: dict,
             tbl, fcol = _partition(ck, sql, cols0)
             if tbl is not None:
                 where, params = _gwhere(fcol)
-                q_sql, q_par = f'SELECT * FROM "{tbl}" WHERE {where} LIMIT {int(limit)}', params
+                q_sql = (f'SELECT * EXCLUDE (__vord) FROM "{tbl}" WHERE {where} '
+                         f'ORDER BY __vord LIMIT {int(limit)}')
+                q_par = params
             else:
                 # No form of the group field on this node. Its per-customer pairing
                 # is done by the snippet that reads it (a Table's Group By key is
@@ -2239,8 +2241,10 @@ def _report_exec(c: duckdb.DuckDBPyConnection, workflow: dict,
             params += strs
         if not preds:
             return (cols0, [])
-        arr = c.execute(f'SELECT * FROM "{tbl}" WHERE {gwhere} AND ({" OR ".join(preds)}) '
-                        f'LIMIT {int(limit)}', params).arrow()
+        _ex = " EXCLUDE (__vord)" if tbl.startswith("_rp_") else ""
+        _od = " ORDER BY __vord" if tbl.startswith("_rp_") else ""
+        arr = c.execute(f'SELECT *{_ex} FROM "{tbl}" WHERE {gwhere} AND ({" OR ".join(preds)})'
+                        f'{_od} LIMIT {int(limit)}', params).arrow()
         cols = [f.name for f in arr.schema]
         data = {f.name: arr.column(i).to_pylist() for i, f in enumerate(arr.schema)}
         rows = [{k: _jsonable(data[k][r]) for k in cols} for r in range(arr.num_rows)]
@@ -2331,19 +2335,66 @@ def _group_context(c: duckdb.DuckDBPyConnection, workflow: dict, node_id: str,
 def _mat_table(c: duckdb.DuckDBPyConnection, store: dict, ck: tuple, sql: str,
                fcol: "str | None") -> tuple:
     """Materialise one report data node as a TEMP TABLE on this request's
-    connection, once. store[ck] = (table name, group column) — or (None, None)
-    when the node carries no form of the group field and so cannot be split."""
-    ent = store.get(ck)
+    connection, once. Returns (table name, partition column) — or (None, None)
+    when the node carries no form of that column and so cannot be split.
+
+    The table holds the node's whole output, so it is independent of WHICH column
+    a caller partitions on; only the returned column differs. Keying the entry on
+    the column lets one render scope by the group field and by the record key
+    without re-running the node."""
+    key = ck + (fcol,)
+    ent = store.get(key)
     if ent is not None:
         return ent
     if fcol is None:
         ent = (None, None)
     else:
         tbl = "_rp_" + re.sub(r"\W", "_", f"{ck[0]}_{ck[1]}")
-        c.execute(f'CREATE OR REPLACE TEMP TABLE "{tbl}" AS ({sql})')
+        if ("__mat__", ck) not in store:
+            # __vord preserves the stream's row order: a WHERE on a table has no
+            # inherent order, and Alteryx emits its letters in record order.
+            c.execute(f'CREATE OR REPLACE TEMP TABLE "{tbl}" AS '
+                      f'(SELECT *, row_number() OVER () AS __vord FROM ({sql}))')
+            store[("__mat__", ck)] = tbl
         ent = (tbl, fcol)
-    store[ck] = ent
+    store[key] = ent
     return ent
+
+
+def _record_key_field(c: duckdb.DuckDBPyConnection, workflow: dict, sql: str,
+                      stream_cols: list) -> "str | None":
+    """The column on the Render tool's incoming stream that identifies ONE letter.
+
+    Alteryx pairs each record's tables to it by the key those Report Tables group
+    on, so the candidates are those group keys (a join may have renamed one to
+    Input_#N_<key>). Several may be present at different grain — a customer key
+    and the parent it rolls up to — and only the FINEST produces one letter per
+    record: picking the parent merged six dealers into a single letter. Choose by
+    distinct count, which is exactly that."""
+    bases: list[str] = []
+    for n in workflow.get("nodes", []):
+        if n.get("toolId") in ("velocity.table", "velocity.chart"):
+            g = str((n.get("config") or {}).get("groupBy") or "").strip()
+            if g and g not in bases:
+                bases.append(g)
+    cands: list[str] = []
+    for b in bases:
+        if b in stream_cols:
+            cands.append(b)
+            continue
+        alias = [x for x in stream_cols if re.fullmatch(rf"Input_#\d+_{re.escape(b)}", x)]
+        if alias:
+            cands.append(sorted(alias)[0])
+    cands = list(dict.fromkeys(cands))
+    if len(cands) <= 1:
+        return cands[0] if cands else None
+    sel = ", ".join('count(DISTINCT "' + x.replace('"', '""') + f'") AS c{i}'
+                    for i, x in enumerate(cands))
+    try:
+        row = c.execute(f"SELECT {sel} FROM ({sql}) _s").fetchone()
+    except Exception:  # noqa: BLE001 - cannot measure: keep the first candidate
+        return cands[0]
+    return cands[max(range(len(cands)), key=lambda i: row[i] or 0)]
 
 
 def _linkkey(v: Any) -> str:
@@ -2419,16 +2470,83 @@ def _compose_grouped(c: duckdb.DuckDBPyConnection, workflow: dict, node_id: str,
     docs = []
     dn = report.data_nodes(node_id, workflow)
     stream_node = dn[0] if dn else None   # the Render tool's incoming records
+
+    # Alteryx renders the DataField once PER RECORD; the group only chooses the
+    # file. One file can therefore hold several dealers' letters, each complete
+    # with its own header band, name, tables and footer.
+    rec_field = None
+    if page.get("perRecord") and stream_node is not None:
+        try:
+            _sql, _cols = _compiled_for(c, workflow, stream_node, compile_cache)
+            rec_field = _record_key_field(c, workflow, _sql, _cols)
+        except Exception:  # noqa: BLE001 - cannot resolve: fall back to one per group
+            rec_field = None
+    brk = ('<div class="v-pagebreak"></div>'
+           if str(page.get("recordSeparator") or "page") != "none" else "")
+
     for gv in groups:
         label = "(null)" if gv is None else str(gv)
         title = f"{title0 or 'Velocity Report'} — {label}"
-        html_g = report.render_document(
-            node_id, workflow,
-            _report_exec(c, workflow, gby, gv, cache=compile_cache,
-                         store=part_store, stream=stream_node),
-            title, page)
+        if rec_field:
+            keys = _group_record_keys(c, workflow, gby, gv, rec_field,
+                                      compile_cache, part_store, stream_node)
+            bodies = [
+                report.build_snippet(
+                    node_id, workflow,
+                    _report_exec(c, workflow, rec_field, k, cache=compile_cache,
+                                 store=part_store, stream=stream_node))
+                for k in keys]
+            bodies = [b for b in bodies if b and b.strip()]
+            html_g = report.render_document(node_id, workflow, None, title, page,
+                                            bodies=bodies, separator=brk)
+        else:
+            html_g = report.render_document(
+                node_id, workflow,
+                _report_exec(c, workflow, gby, gv, cache=compile_cache,
+                             store=part_store, stream=stream_node),
+                title, page)
         docs.append({"group": label, "name": _safe_filename(label, "html"), "html": html_g})
     return docs, group_count
+
+
+def _compiled_for(c: duckdb.DuckDBPyConnection, workflow: dict, node: tuple,
+                  cache: dict) -> tuple:
+    """(sql, columns) for a (node, anchor), reusing the render's compile cache."""
+    if node in cache:
+        return cache[node]
+    probe = _make_probe(c)
+    sql = compile_workflow(workflow, node[0], node[1],
+                           lambda s_: view_name(s_.replace("upload:", "")), probe=probe)
+    ent = (sql, [m["name"] for m in probe(sql)])
+    cache[node] = ent
+    return ent
+
+
+def _group_record_keys(c: duckdb.DuckDBPyConnection, workflow: dict, gby: str, gv,
+                       rec_field: str, cache: dict, store: dict, stream_node: tuple) -> list:
+    """The record keys of one group, in stream order — one letter each."""
+    ex = _report_exec(c, workflow, gby, gv, cache=cache, store=store, stream=stream_node)
+    _cols, rows = ex(stream_node[0], stream_node[1], 100_000)
+    out: list = []
+    seen: set = set()
+    for r in rows:
+        v = r.get(rec_field)
+        k = "\x00null" if v is None else str(v)
+        if k not in seen:
+            seen.add(k)
+            out.append(v)
+
+    def _order(v):
+        """Alteryx emits a file's letters in record-key order (its joins sort by
+        the join key). Numbers sort as numbers so 101350 precedes 1013500."""
+        if v is None:
+            return (2, 0.0, "")
+        try:
+            return (0, float(str(v).replace(",", "")), "")
+        except (TypeError, ValueError):
+            return (1, 0.0, str(v).lower())
+
+    return sorted(out, key=_order)
 
 
 

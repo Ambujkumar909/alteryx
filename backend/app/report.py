@@ -900,9 +900,16 @@ def _page_css(cfg: dict) -> str:
     return css
 
 
-def render_document(node_id: str, workflow: dict, exec_sql: ExecFn, title: str = "",
-                    page: dict | None = None) -> str:
-    body = build_snippet(node_id, workflow, exec_sql)
+def render_document(node_id: str, workflow: dict, exec_sql: "ExecFn | None", title: str = "",
+                    page: dict | None = None, bodies: "list[str] | None" = None,
+                    separator: str = "") -> str:
+    """One document. `bodies` supplies ready-made per-record letters (Alteryx
+    renders its DataField once per record and only splits FILES by the group
+    field), joined by `separator` — a page break by default."""
+    if bodies is None:
+        body = build_snippet(node_id, workflow, exec_sql)
+    else:
+        body = separator.join(bodies)
     # The report already carries its own header/footer band (an imported Alteryx
     # header macro) — a second Velocity banner on top of it is just noise.
     has_band = "v-rpthdr" in body

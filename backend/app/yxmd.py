@@ -844,6 +844,17 @@ def _cfg_render(c: ET.Element) -> dict:
     fm = _txt(c.find("FilenameModifier"))
     if fm:
         cfg["filenameMode"] = fm
+    # Alteryx renders the DataField snippet ONCE PER RECORD, one after another;
+    # GroupField only decides which FILE those letters land in. A file holding six
+    # dealers therefore holds six complete letters, not one merged document.
+    df = _txt(c.find("DataField"))
+    if df:
+        cfg["dataField"] = df
+        cfg["perRecord"] = True
+    sep = _txt(c.find("Separator"))
+    if sep:
+        # Continuous = each record's report starts on a fresh page (Designer's default)
+        cfg["recordSeparator"] = "page" if sep.lower() in ("continuous", "page", "pagebreak") else "none"
     # Designer wrote to a path on the author's machine. In the browser the report
     # is a download, so keep the file NAME as the download name and remember the
     # original path for the panel.

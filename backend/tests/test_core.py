@@ -385,4 +385,36 @@ S.run(T, 'output 1 passes every record', lambda: len(_b('one')), 4)
 S.run(T, 'output 2 passes every record', lambda: len(_b('two')), 4)
 S.run(T, 'output 3 passes every record', lambda: len(_b('three')), 4)
 
+# ------------------------------------------------- Alteryx text comparison --
+# Alteryx compares TEXT without regard to case. The SM cleaning workflow leans on
+# it: a Formula sets "Others", and a later one tests != "others". Comparing case-
+# sensitively sent all 2.3M records down the wrong branch, so every Shipment Type
+# came out "not to consider" and every Normalized Weight 0.
+T = 'Formula · text comparison is case-insensitive (Alteryx)'
+def _expr(expression, value='Others'):
+    w = WF()
+    src = w.src(DS['ship'], {'limit': 1})
+    f1 = w.node('velocity.formula', {'formulas': [
+        {'target': 'Norm', 'expression': f'"{value}"', 'type': 'V_String', 'enabled': True},
+        {'target': 'Out', 'expression': expression, 'type': 'V_String', 'enabled': True}]})
+    w.edge(src, f1)
+    return rows_of(w.run(f1))[0]['Out']
+
+
+S.run(T, 'equality ignores case', lambda: _expr('IF [Norm] = "others" THEN "hit" ELSE "miss" ENDIF'), 'hit')
+S.run(T, 'inequality ignores case', lambda: _expr('IF [Norm] != "others" THEN "hit" ELSE "miss" ENDIF'), 'miss')
+S.run(T, 'a genuinely different value still differs', lambda:
+      _expr('IF [Norm] = "others" THEN "hit" ELSE "miss" ENDIF', value='Retailer'), 'miss')
+S.run(T, 'IN ignores case', lambda:
+      _expr('IF [Norm] IN ("others","misc") THEN "hit" ELSE "miss" ENDIF'), 'hit')
+S.run(T, 'NOT IN ignores case', lambda:
+      _expr('IF [Norm] NOT IN ("others") THEN "hit" ELSE "miss" ENDIF'), 'miss')
+S.run(T, 'the real SM condition routes to sales', lambda:
+      _expr('IF [Norm] != "others" THEN "not to consider" ELSE "sales" ENDIF'), 'sales')
+# numbers must keep comparing as numbers, not as text
+S.run(T, 'numeric comparison is untouched', lambda:
+      _expr('IF 10 > 9 THEN "hit" ELSE "miss" ENDIF'), 'hit')
+S.run(T, 'numeric equality is untouched', lambda:
+      _expr('IF 2.50 = 2.5 THEN "hit" ELSE "miss" ENDIF'), 'hit')
+
 sys.exit(1 if S.summary() else 0)

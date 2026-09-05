@@ -18,6 +18,7 @@ import { FormulaListEditor } from './FormulaListEditor';
 import { SortListEditor } from './SortListEditor';
 import { InputReadOptions } from './InputReadOptions';
 import { DirectoryBrowse } from './DirectoryBrowse';
+import { DynamicInputFiles } from './DynamicInputFiles';
 import { InDbSource } from './InDbSource';
 import { InDbWrite } from './InDbWrite';
 import { ReportRender, ReportEmail } from './ReportActions';
@@ -32,6 +33,7 @@ const CUSTOM_PANEL_TOOLS = new Set([
   'velocity.directory', 'velocity.dboutput', 'velocity.s3input', 'velocity.restinput',
   'velocity.deltaread', 'velocity.s3output', 'velocity.deltawrite',
   'velocity.indb.connect', 'velocity.indb.streamin', 'velocity.indb.write',
+  'velocity.dynamicinput',
 ]);
 
 export function ConfigPanel() {
@@ -192,6 +194,7 @@ export function ConfigPanel() {
         {tool.toolId === 'velocity.indb.connect' && <InDbSource nodeId={node.id} />}
         {tool.toolId === 'velocity.indb.streamin' && <InDbSource nodeId={node.id} connOnly />}
         {tool.toolId === 'velocity.indb.write' && <InDbWrite nodeId={node.id} />}
+        {tool.toolId === 'velocity.dynamicinput' && <DynamicInputFiles nodeId={node.id} />}
         {tool.toolId === 'velocity.render' && <ReportRender nodeId={node.id} />}
         {tool.toolId === 'velocity.emailsend' && <ReportEmail nodeId={node.id} />}
         {tool.toolId === 'velocity.s3output' && <ConnectorExport nodeId={node.id} kind="s3" />}

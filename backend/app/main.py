@@ -13,6 +13,7 @@ import sys
 import time
 import shutil
 import uuid
+import hashlib
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
+from . import engine as engine_mod
 from .engine import compile_workflow, CompileError, mg_names, safe_ident
 from .vel import vel_to_sql
 from .vel import VelError
@@ -134,6 +136,33 @@ def _user(request) -> dict:
     return request.state.user
 
 
+
+def _duck_memory() -> str:
+    """DuckDB memory cap: VELOCITY_DUCKDB_MEMORY, else 70% of the RAM the process
+    can see (a fixed 4GB ran the 2.3M-record SM workflow out of memory on a 12GB
+    machine while 8GB sat idle). Never below 2GB."""
+    env = os.environ.get("VELOCITY_DUCKDB_MEMORY", "").strip()
+    if env:
+        return env
+    total_kb = 0
+    try:
+        with open("/proc/meminfo") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    total_kb = int(line.split()[1])
+                    break
+    except OSError:
+        pass
+    gb = max(2, int(total_kb / 1024 / 1024 * 0.7)) if total_kb else 4
+    return f"{gb}GB"
+
+
+def _duck_threads() -> int:
+    env = os.environ.get("VELOCITY_DUCKDB_THREADS", "").strip()
+    if env.isdigit():
+        return max(1, int(env))
+    return max(2, min(8, (os.cpu_count() or 4)))
+
 def con() -> duckdb.DuckDBPyConnection:
     # IN-MEMORY connection per request. Nothing persistent lives in DuckDB (catalog
     # is JSON, data is parquet, all views/tables are TEMP), so a shared DB file only
@@ -141,8 +170,8 @@ def con() -> duckdb.DuckDBPyConnection:
     # In-memory = zero lock contention, true request concurrency. Spill-to-disk via
     # temp_directory keeps big queries out-of-core.
     c = duckdb.connect()
-    c.execute("PRAGMA threads=4")
-    c.execute("PRAGMA memory_limit='4GB'")
+    c.execute(f"PRAGMA threads={_duck_threads()}")
+    c.execute(f"PRAGMA memory_limit='{_duck_memory()}'")
     c.execute(f"PRAGMA temp_directory='{(DATA_DIR / 'tmp').as_posix()}'")
     c.execute("PRAGMA max_temp_directory_size='50GB'")
     register_udfs(c)  # xml_to_json, json_flatten, title_case
@@ -186,6 +215,16 @@ CONNS = load_conns()
 
 def view_name(dsid: str) -> str:
     return f'"ds_{dsid}"'
+
+
+def _dataset_name(source: str) -> str:
+    """Original file name of an uploaded dataset — what a Dynamic Input writes into
+    its file-name column, so rows say 'MAY 2026 - WR.xlsx', not a dataset id."""
+    meta = CATALOG.get(str(source).replace("upload:", ""))
+    return str(meta.get("name", "")) if meta else ""
+
+
+engine_mod.DATASET_NAME = _dataset_name
 
 
 def register_views(c: duckdb.DuckDBPyConnection, ids: "set[str] | None" = None) -> None:
@@ -261,14 +300,17 @@ def _make_probe(c: duckdb.DuckDBPyConnection):
 
 
 def _wf_ids(workflow: dict) -> "set[str]":
-    """Dataset ids actually referenced by a workflow's input nodes (config.source)."""
+    """Dataset ids actually referenced by a workflow's input nodes — `config.source`,
+    and the `config.sources` list a Dynamic Input reads many files from."""
     ids: set[str] = set()
     for n in workflow.get("nodes", []):
-        src = (n.get("config") or {}).get("source")
-        if isinstance(src, str) and src:
-            src = src.replace("upload:", "")
-            if src in CATALOG:
-                ids.add(src)
+        cfg = n.get("config") or {}
+        refs = [cfg.get("source")] + list(cfg.get("sources") or [])
+        for src in refs:
+            if isinstance(src, str) and src:
+                src = src.replace("upload:", "")
+                if src in CATALOG:
+                    ids.add(src)
     return ids
 
 
@@ -958,6 +1000,54 @@ def _xlsx_sheet_stats(src_path: Path) -> "dict[str, tuple[int, int]] | None":
         return None
 
 
+def _xlsx_error_cells(src_path: Path, sheet_name: str) -> "dict[tuple[int, int], str]":
+    """(row, col) -> error text ('#N/A', '#DIV/0!', ...) for one sheet, 0-based
+    absolute coordinates. Alteryx reads an Excel error cell as its text — a
+    ParentCode of #N/A stays '#N/A' all the way to the output — while calamine
+    hands us ''. Only the cells are scanned (a book with none costs one find())."""
+    import re
+    import zipfile
+    from xml.etree import ElementTree as ET
+
+    def local(tag: str) -> str:
+        return tag.rsplit("}", 1)[-1]
+
+    def col_of(ref: str) -> int:
+        n = 0
+        for ch in ref:
+            if ch.isalpha():
+                n = n * 26 + (ord(ch.upper()) - 64)
+            else:
+                break
+        return n - 1
+
+    out: dict[tuple[int, int], str] = {}
+    try:
+        with zipfile.ZipFile(str(src_path)) as z:
+            wbx = ET.fromstring(z.read("xl/workbook.xml"))
+            rels = ET.fromstring(z.read("xl/_rels/workbook.xml.rels"))
+            rid2tgt = {rel.get("Id"): rel.get("Target") or ""
+                       for rel in rels if local(rel.tag) == "Relationship"}
+            tgt = None
+            for el in wbx.iter():
+                if local(el.tag) == "sheet" and el.get("name") == sheet_name:
+                    rid = next((v for k, v in el.attrib.items() if local(k) == "id"), None)
+                    t = rid2tgt.get(rid, "")
+                    tgt = t.lstrip("/") if t.startswith("/") else (t if t.startswith("xl/") else f"xl/{t}")
+            if not tgt or tgt not in z.namelist():
+                return out
+            raw = z.read(tgt)
+            if b't="e"' not in raw:
+                return out
+            pat = rb'<c r="([A-Z]+)(\d+)"[^>]*\bt="e"[^>]*>(?:<f>.*?</f>|<f[^>]*/>)?<v>([^<]*)</v>'
+            for m in re.finditer(pat, raw, re.S):
+                out[(int(m.group(2)) - 1, col_of(m.group(1).decode()))] = \
+                    m.group(3).decode("utf-8", "ignore")
+    except Exception:  # noqa: BLE001 - not an xlsx zip / odd layout: no error cells
+        return {}
+    return out
+
+
 def ingest_excel(
     src_path: Path,
     parquet_path: Path,
@@ -1005,7 +1095,20 @@ def ingest_excel(
                 if n > best_rows:
                     best_rows, chosen = n, name
 
-    data = wb.get_sheet_by_name(chosen).to_python()
+    sheet_obj = wb.get_sheet_by_name(chosen)
+    data = sheet_obj.to_python()
+    errs = _xlsx_error_cells(src_path, chosen)
+    if errs:
+        # calamine trims leading empty rows/cols, so shift absolute refs by start
+        r0, c0 = (sheet_obj.start or (0, 0))
+        data = [list(r) for r in data]
+        for (er, ec), txt in errs.items():
+            rr, cc = er - r0, ec - c0
+            if 0 <= rr < len(data) and cc >= 0:
+                row = data[rr]
+                while len(row) <= cc:
+                    row.append("")
+                row[cc] = txt or "#N/A"
     # blank-row filter; equivalent to `any(str(x).strip() != "" for x in r)` but
     # without a str() call per cell (non-strings incl. None never stringify blank)
     rows = [r for r in data if any(not isinstance(x, str) or x.strip() for x in r)]
@@ -1765,16 +1868,26 @@ def run(req: RunRequest, request: Request) -> dict[str, Any]:
         c.close()
         raise HTTPException(400, str(e)) from e
     try:
-        # One pass: the window count rides along with the page instead of a second
-        # full plan+scan of the chain (the count alone was ~40% of a preview).
-        arr = c.execute(
-            f"SELECT *, count(*) OVER () AS __vtotal FROM ({sql}) _q "
-            f"LIMIT {int(req.limit)} OFFSET {int(req.offset)}").arrow()
-        if arr.num_rows:
-            total = int(arr.column("__vtotal")[0].as_py())
-        else:   # page past the end (or empty result): count directly
-            total = c.execute(f"SELECT count(*) FROM ({sql}) _q").fetchone()[0]
-        arr = arr.drop(["__vtotal"])
+        snap = _run_snapshot(c, sql, req.workflow)
+        if snap is not None:
+            # Every page is read from ONE execution's result. Paging by re-running
+            # the query gave inconsistent pages: a hash aggregate's row order is
+            # not stable between executions, so rows moved across page boundaries
+            # (some shown twice, others never) on the 446k-row SM output.
+            src = f"read_parquet('{snap}')"
+            total = c.execute(f"SELECT count(*) FROM {src}").fetchone()[0]
+            arr = c.execute(f"SELECT * FROM {src} LIMIT {int(req.limit)} OFFSET {int(req.offset)}").arrow()
+        else:
+            # One pass: the window count rides along with the page instead of a second
+            # full plan+scan of the chain (the count alone was ~40% of a preview).
+            arr = c.execute(
+                f"SELECT *, count(*) OVER () AS __vtotal FROM ({sql}) _q "
+                f"LIMIT {int(req.limit)} OFFSET {int(req.offset)}").arrow()
+            if arr.num_rows:
+                total = int(arr.column("__vtotal")[0].as_py())
+            else:   # page past the end (or empty result): count directly
+                total = c.execute(f"SELECT count(*) FROM ({sql}) _q").fetchone()[0]
+            arr = arr.drop(["__vtotal"])
     except Exception as e:  # noqa: BLE001
         c.close()
         raise HTTPException(400, f"Query error: {e}\nSQL: {sql}") from e
@@ -1782,6 +1895,47 @@ def run(req: RunRequest, request: Request) -> dict[str, Any]:
     payload = _arrow_to_payload(arr, total)
     payload["sql"] = sql
     return payload
+
+
+_SNAPSHOT_TTL = 2 * 3600          # seconds a run snapshot stays on disk
+_SNAPSHOT_SKIP = ("velocity.indb", "velocity.predictive", "velocity.textinput")
+
+
+def _run_snapshot(c: duckdb.DuckDBPyConnection, sql: str, workflow: dict) -> "str | None":
+    """Materialise a /api/run result once, as Parquet, and page every request from
+    that file. Keyed by the SQL text plus the mtime of every dataset it reads, so a
+    re-ingested dataset (sheet/header change under the same id) misses the cache.
+    Workflows that read live external systems (In-DB, predictive, client-side Text
+    Input) are never snapshotted. Any failure falls back to direct execution."""
+    try:
+        nodes = workflow.get("nodes") or []
+        if any(str(n.get("toolId", "")).startswith(_SNAPSHOT_SKIP) for n in nodes):
+            return None
+        parts = [sql]
+        for dsid in sorted(_wf_ids(workflow)):
+            pq_path = PARQUET_DIR / f"{dsid}.parquet"
+            if pq_path.exists():
+                parts.append(f"{dsid}:{pq_path.stat().st_mtime_ns}")
+        key = hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()
+        cache = DATA_DIR / "tmp" / "runcache"
+        cache.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        for old in cache.glob("*.parquet"):
+            try:
+                if now - old.stat().st_mtime > _SNAPSHOT_TTL:
+                    old.unlink()
+            except OSError:
+                pass
+        path = cache / f"{key}.parquet"
+        if not path.exists():
+            tmp = cache / f"{key}.{os.getpid()}.{int(now * 1000)}.tmp"
+            c.execute(f"COPY ({sql}) TO '{tmp.as_posix()}' (FORMAT PARQUET)")
+            os.replace(tmp, path)
+        else:
+            os.utime(path, None)
+        return path.as_posix()
+    except Exception:  # noqa: BLE001 - snapshotting is an optimisation, never a failure
+        return None
 
 
 class RunGraphRequest(BaseModel):

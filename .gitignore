@@ -48,3 +48,11 @@ image.png
 
 # generated dealer letters (real customer documents) — never publish
 /report/
+
+# real SM production data & customer documents: never publish
+/Last 13 Month file/
+/Sm Mapping/
+/Re__Regarding_alteryx_mail_workflow_/
+/SM File Cleaning Workflow*.yxmd
+/*.xlsx
+/backend/tests/_sm_*.json

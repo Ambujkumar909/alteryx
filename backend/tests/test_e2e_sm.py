@@ -92,20 +92,18 @@ for u in wf['unresolvedInputs']:
             break
 S.check('Import', 'every mapping workbook input was matched', bound, 4)
 
-# The batch macro (SM_Excel_Fixer) that reads each Excel in the directory imports
-# as a PASS-THROUGH placeholder, so the graph stays whole. To make the workflow
-# runnable we feed the transaction fixture into the placeholder in place of the
-# Directory scan it used to consume — exactly the substitution the importer's
-# issue message asks for. Everything downstream is untouched.
-ph = [n['id'] for n in wf['nodes'] if n['toolId'] == 'velocity.placeholder']
-S.check('Import', 'the batch macro became a pass-through placeholder', len(ph), 1)
-wf['nodes'].append({'id': 'TXN', 'toolId': 'velocity.input',
-                    'config': {'source': f"upload:{DS['txn']}"}})
-wf['edges'] = [e for e in wf['edges'] if e['target'] != ph[0]]
-wf['edges'].append({'source': 'TXN', 'target': ph[0],
-                    'sourceAnchor': 'output', 'targetAnchor': 'input'})
+# The batch macro (SM_Excel_Fixer) READS each Excel the Directory lists, so it
+# imports as a Dynamic Input — a pass-through would hand the listing itself to the
+# Select downstream. Point it at the transaction fixture, which is exactly what a
+# user does with the real folder.
+dyn = [n['id'] for n in wf['nodes'] if n['toolId'] == 'velocity.dynamicinput']
+S.check('Import', 'the file-reading batch macro became a Dynamic Input', len(dyn), 1)
+S.check('Import', 'no pass-through placeholder is left',
+        [n['id'] for n in wf['nodes'] if n['toolId'] == 'velocity.placeholder'], [])
+nodes[dyn[0]]['config']['sources'] = [DS['txn']]
+nodes[dyn[0]]['config']['filenameField'] = ''
 
-S_ph = ph[0]
+S_ph = dyn[0]
 
 def run(nid, anchor='output', limit=200):
     return rows_of(_post_json('/api/run', {'workflow': wf, 'nodeId': nid,

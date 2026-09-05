@@ -137,12 +137,12 @@ def main() -> int:
             if base.startswith(frag):
                 nodes[u['nodeId']]['config']['source'] = f"upload:{info['id']}"
                 nodes[u['nodeId']]['config'].pop('sourcePath', None)
-    ph = [n['id'] for n in wf['nodes'] if n['toolId'] == 'velocity.placeholder']
-    wf['nodes'].append({'id': 'TXN', 'toolId': 'velocity.input', 'x': 0, 'y': 0,
-                        'config': {'source': f"upload:{ds_txn['id']}"}})
-    wf['edges'] = [e for e in wf['edges'] if e['target'] != ph[0]]
-    wf['edges'].append({'id': 'eTXN', 'source': 'TXN', 'target': ph[0],
-                        'sourceAnchor': 'output', 'targetAnchor': 'input'})
+    # The file-reading batch macro imports as a Dynamic Input; give it the real
+    # transaction workbook, the way a user points it at the month folder.
+    dyn = [n['id'] for n in wf['nodes'] if n['toolId'] == 'velocity.dynamicinput']
+    S.check('Import', 'the batch macro became a Dynamic Input', len(dyn), 1)
+    nodes[dyn[0]]['config']['sources'] = [ds_txn['id']]
+    nodes[dyn[0]]['config']['filenameField'] = ''
 
     def run(nid, anchor='output', limit=100):
         return rows_of(_post_json('/api/run', {'workflow': wf, 'nodeId': nid,

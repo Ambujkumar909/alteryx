@@ -18,6 +18,7 @@ export function ImportAlteryx({ result, onClose }: { result: YxmdImport; onClose
   const loadWorkflow = useStore((s) => s.loadWorkflow);
   const registerBackendDataset = useStore((s) => s.registerBackendDataset);
   const [bound, setBound] = useState<Record<string, string>>({});
+  const [boundFiles, setBoundFiles] = useState<Record<string, { ids: string[]; names: Record<string, string> }>>({});
   const [boundLogo, setBoundLogo] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -31,21 +32,40 @@ export function ImportAlteryx({ result, onClose }: { result: YxmdImport; onClose
       fileRef.current.accept = isImage(nodeId)
         ? '.jpg,.jpeg,.png,.gif,.webp,.bmp'
         : '.csv,.tsv,.txt,.tab,.psv,.json,.ndjson,.xlsx,.xls,.xlsb,.xlsm,.ods,.parquet';
+      fileRef.current.multiple = isFiles(nodeId);
     }
     fileRef.current?.click();
   };
 
   const isImage = (nodeId: string) =>
     result.unresolvedInputs.find((u) => u.nodeId === nodeId)?.kind === 'image';
+  // A macro that read a folder becomes a Dynamic Input: it binds to MANY files.
+  const isFiles = (nodeId: string) =>
+    result.unresolvedInputs.find((u) => u.nodeId === nodeId)?.kind === 'files';
 
   const onFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+    const picked = Array.from(e.target.files ?? []);
+    const file = picked[0];
     const nodeId = pickFor.current;
     e.target.value = '';
     if (!file || !nodeId) return;
     setBusy(nodeId);
     setError(null);
     try {
+      if (isFiles(nodeId)) {
+        // every file becomes a dataset; the tool reads them as one stream
+        const ids: string[] = [];
+        const names: Record<string, string> = {};
+        for (const f of picked) {
+          const info = await uploadDataset(f);
+          registerBackendDataset(info.id, info.name, info.rows, info.columns.length);
+          ids.push(info.id);
+          names[info.id] = f.name;
+        }
+        setBoundFiles((b) => ({ ...b, [nodeId]: { ids, names } }));
+        setBusy(null);
+        return;
+      }
       if (isImage(nodeId)) {
         // A header logo is an IMAGE, not a dataset: it must reach the render
         // engine inline (a browser URL is unreachable from the PDF renderer),
@@ -100,6 +120,8 @@ export function ImportAlteryx({ result, onClose }: { result: YxmdImport; onClose
         let cfg = n.config;
         if (bound[n.id]) cfg = { ...cfg, source: bound[n.id] };
         if (boundLogo[n.id]) cfg = { ...cfg, logo: boundLogo[n.id] };
+        const bf = boundFiles[n.id];
+        if (bf) cfg = { ...cfg, sources: bf.ids, names: bf.names };
         return cfg === n.config ? n : { ...n, config: cfg };
       }),
       edges: result.edges,
@@ -109,7 +131,7 @@ export function ImportAlteryx({ result, onClose }: { result: YxmdImport; onClose
   };
 
   const inputs = result.unresolvedInputs;
-  const doneCount = inputs.filter((u) => bound[u.nodeId] || boundLogo[u.nodeId]).length;
+  const doneCount = inputs.filter((u) => bound[u.nodeId] || boundLogo[u.nodeId] || boundFiles[u.nodeId]).length;
 
   return (
     <div className="v-modal-back" onClick={onClose}>
@@ -144,13 +166,14 @@ export function ImportAlteryx({ result, onClose }: { result: YxmdImport; onClose
                   return (
                     <li key={u.nodeId}>
                       <div className="v-bindname">
-                        <strong>{base || '(folder)'}</strong>
+                        <strong>{isFiles(u.nodeId) ? 'Folder this macro read' : base || '(folder)'}</strong>
                         {u.sheet && <em> · sheet {u.sheet}</em>}
                         <span className="v-bindpath">{u.path}</span>
                       </div>
-                      {bound[u.nodeId] || boundLogo[u.nodeId] ? (
+                      {bound[u.nodeId] || boundLogo[u.nodeId] || boundFiles[u.nodeId] ? (
                         <span className="v-bound">
-                          <Icon name="Check" size={13} /> bound
+                          <Icon name="Check" size={13} />{' '}
+                          {boundFiles[u.nodeId] ? `${boundFiles[u.nodeId]!.ids.length} files` : 'bound'}
                         </span>
                       ) : (
                         <span className="v-bindbtns">
@@ -171,7 +194,7 @@ export function ImportAlteryx({ result, onClose }: { result: YxmdImport; onClose
                             onClick={() => browse(u.nodeId)}
                           >
                             <Icon name="FolderOpen" size={13} />
-                            {busy === u.nodeId ? 'Loading…' : 'Browse…'}
+                            {busy === u.nodeId ? 'Loading…' : isFiles(u.nodeId) ? 'Browse files…' : 'Browse…'}
                           </button>
                         </span>
                       )}

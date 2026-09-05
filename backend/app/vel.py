@@ -176,6 +176,17 @@ class _Parser:
         self.p = 0
         self._str: set[str] = set()   # emitted fragments known to be textual
 
+    def _ci(self, sql: str) -> str:
+        """Fold a fragment for Alteryx's case-insensitive text comparison."""
+        return f"lower(CAST({sql} AS VARCHAR))"
+
+    def _in_sql(self, left: str, items: list, neg: bool) -> str:
+        """IN / NOT IN over text ignores case, like every other Alteryx comparison."""
+        op = "NOT IN" if neg else "IN"
+        if items and any(self._is_str(i) for i in items):
+            return f"({self._ci(left)} {op} ({', '.join(self._ci(i) for i in items)}))"
+        return f"({left} {op} ({', '.join(items)}))"
+
     def _is_str(self, sql: str) -> bool:
         """Does this emitted fragment produce text? String literals and the
         string-returning function library are known statically; a bare column
@@ -212,7 +223,7 @@ class _Parser:
                 self.nxt()
                 items.append(self.expr(0))
         self.expect("rp")
-        return ", ".join(items)
+        return items
 
     def expr(self, minbp):
         left = self.unary()
@@ -220,13 +231,13 @@ class _Parser:
             t = self.peek()
             if t[0] == "kw" and t[1] == "IN" and minbp <= 5:
                 self.nxt()
-                left = f"({left} IN ({self._inlist()}))"
+                left = self._in_sql(left, self._inlist(), False)
                 continue
             if (t[0] == "kw" and t[1] == "NOT" and minbp <= 5
                     and self.toks[self.p + 1][0] == "kw" and self.toks[self.p + 1][1] == "IN"):
                 self.nxt()
                 self.nxt()
-                left = f"({left} NOT IN ({self._inlist()}))"
+                left = self._in_sql(left, self._inlist(), True)
                 continue
             op = t[1] if t[0] == "op" else (t[1] if t[0] == "kw" and t[1] in ("AND", "OR") else None)
             if op is None or op not in BIND or BIND[op][0] < minbp:
@@ -245,12 +256,18 @@ class _Parser:
             # the other side with TRY_CAST(.. AS DOUBLE) so comparing a text column
             # against a number never binder-errors — junk text becomes NULL, which
             # fails the predicate (routes to false/reject) instead of crashing.
-            if sqlop in ("<", "<=", ">", ">=", "=", "<>") and not getattr(self, "portable", False):
+            if sqlop in ("<", "<=", ">", ">=", "=", "<>"):
                 ln, rn = _is_num_lit(left), _is_num_lit(right)
-                if ln and not rn:
+                if not getattr(self, "portable", False) and ln and not rn:
                     right = f"TRY_CAST({right} AS DOUBLE)"
-                elif rn and not ln:
+                elif not getattr(self, "portable", False) and rn and not ln:
                     left = f"TRY_CAST({left} AS DOUBLE)"
+                elif self._is_str(left) or self._is_str(right):
+                    # Alteryx compares TEXT without regard to case: a workflow that
+                    # tests [Normalized Shipper] != "others" against the "Others" it
+                    # set two tools earlier relies on it, and comparing case-
+                    # sensitively sent every record down the wrong branch.
+                    left, right = self._ci(left), self._ci(right)
             left = f"({left} {sqlop} {right})"
         return left
 
@@ -287,6 +304,9 @@ class _Parser:
             if t[1] == "FALSE":
                 return "FALSE"
             if t[1] == "NULL":
+                if self.peek()[0] == "lp":          # Alteryx spells it Null() too
+                    self.nxt()
+                    self.expect("rp")
                 return "NULL"
             if t[1] == "IF":
                 return self.parse_if()

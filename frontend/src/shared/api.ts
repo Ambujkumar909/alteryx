@@ -539,7 +539,7 @@ export interface YxmdUnresolved {
   nodeId: string;
   path: string;
   sheet: string;
-  kind?: 'image' | 'dataset';
+  kind?: 'image' | 'dataset' | 'files';   // 'files': a Dynamic Input reads a whole folder
 }
 export interface YxmdImport {
   name: string;

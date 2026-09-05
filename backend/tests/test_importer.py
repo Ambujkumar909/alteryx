@@ -228,7 +228,7 @@ S.run(T, 'target field name captured', lambda: [f['target'] for f in frm], ['A',
 S.run(T, 'Alteryx type carried through', lambda: frm[1]['type'], 'V_WString')
 
 T = 'Find Replace'
-for ax, vx in [('FindWhole', 'entire'), ('FindAny', 'any'), ('FindBeg', 'beginning')]:
+for ax, vx in [('FindWhole', 'entire'), ('FindAny', 'anypart'), ('FindBeg', 'beginning')]:
     S.run(T, f'FindMode {ax} -> {vx}', (lambda a=ax: yxmd.convert(doc(node('1', f'{P}.FindReplace.FindReplace',
           f'<FieldFind>F</FieldFind><FieldSearch>S</FieldSearch><FindMode>{a}</FindMode>'
           )))['nodes'][0]['config']['matchMode']), vx)

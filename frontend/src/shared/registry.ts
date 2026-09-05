@@ -166,6 +166,15 @@ export const TOOLS: ToolMeta[] = [
   t({ toolId: 'velocity.deltawrite', name: 'Delta Lake Writer', category: 'inout', icon: 'Layers', blurb: 'ACID append/overwrite to Delta Lake (local or S3).', inputs: [IN()], outputs: [], capabilities: [], config: [] }),
   t({ toolId: 'velocity.restinput', name: 'REST API Input', category: 'inout', icon: 'Globe', blurb: 'GET/POST a JSON API and flatten it to rows.', inputs: [], outputs: [OUT()], capabilities: ['STREAMING'], runnable: true, config: [] }),
   t({ toolId: 'velocity.directory', name: 'Directory', category: 'inout', icon: 'FolderTree', blurb: 'Enumerate files under a path as rows.', inputs: [], outputs: [OUT()], capabilities: ['STREAMING'], runnable: true, config: [] }),
+  // Alteryx Dynamic Input — and the equivalent of a batch macro that reads every
+  // file a Directory tool lists, which a .yxmd cannot carry.
+  t({ toolId: 'velocity.dynamicinput', name: 'Dynamic Input', category: 'inout', icon: 'FolderSymlink', blurb: 'Read MANY files as one stream — a whole folder, unioned.', inputs: [IN('input', 'In', 'optional')], outputs: [OUT()], capabilities: ['STREAMING'], runnable: true, config: [
+    f('unionBy', 'Match columns by', 'select', { default: 'position', options: [
+      { value: 'position', label: 'Position (headings may differ)' },
+      { value: 'name', label: 'Name (missing columns become empty)' },
+    ], help: 'By position, the first file’s headings are used for all of them — the way a file-fixer macro normalises a month whose column is spelled differently.' }),
+    f('filenameField', 'Add file name as column', 'text', { default: 'FileName', placeholder: 'blank = no column' }),
+  ] }),
   t({ toolId: 'velocity.s3input', name: 'S3 / MinIO Input', category: 'inout', icon: 'Cloud', blurb: 'Read CSV/Parquet/JSON from S3 or MinIO (httpfs).', inputs: [], outputs: [OUT()], capabilities: ['SQL_PUSHDOWN', 'STREAMING'], runnable: true, config: [] }),
   t({ toolId: 'velocity.s3output', name: 'S3 / MinIO Output', category: 'inout', icon: 'CloudUpload', blurb: 'Write CSV/Parquet/JSON to S3 or MinIO.', inputs: [IN()], outputs: [], capabilities: [], config: [] }),
   t({ toolId: 'velocity.gsheets', name: 'Google Sheets Input', category: 'inout', icon: 'Sheet', blurb: 'Read a sheet range.', inputs: [], outputs: [OUT()], capabilities: ['STREAMING'], config: [f('id', 'Sheet ID', 'text'), f('range', 'Range', 'text', { default: 'A1:Z' })] }),

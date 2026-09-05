@@ -424,11 +424,15 @@ def visible_datasets(user: dict) -> "set[str] | None":
 def workflow_dsids(workflow: dict) -> "set[str]":
     out: set[str] = set()
     for n in workflow.get("nodes", []):
-        src = str((n.get("config") or {}).get("source") or "")
-        if src.startswith("upload:"):
-            src = src[7:]
-        if DSID_RE.match(src):
-            out.add(src)
+        cfg = n.get("config") or {}
+        # `sources`: a Dynamic Input reads many uploaded files at once; each one is
+        # a dataset whose ownership must be checked like any other input.
+        for raw in [cfg.get("source")] + list(cfg.get("sources") or []):
+            src = str(raw or "")
+            if src.startswith("upload:"):
+                src = src[7:]
+            if DSID_RE.match(src):
+                out.add(src)
     return out
 
 

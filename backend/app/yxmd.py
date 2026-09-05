@@ -109,7 +109,7 @@ AGG_MAP = {
     "Concat": "concat", "CountNull": "countnull",
 }
 
-FIND_MODE = {"FindBeg": "beginning", "FindAny": "any", "FindWhole": "entire"}
+FIND_MODE = {"FindBeg": "beginning", "FindAny": "anypart", "FindWhole": "entire"}
 
 
 def _txt(el: ET.Element | None, default: str = "") -> str:
@@ -954,6 +954,7 @@ def convert(xml_bytes: bytes | str, macros: "dict[str, bytes] | None" = None) ->
     issues: list[str] = []
     unresolved: list[dict] = []
     placeholders: list[dict] = []
+    unresolved_macros: list[dict] = []
     pending_macros: list[tuple] = []
     tool_of: dict[str, str] = {}
 
@@ -1015,6 +1016,8 @@ def convert(xml_bytes: bytes | str, macros: "dict[str, bytes] | None" = None) ->
                           "x": nx, "y": ny})
             tool_of[nid] = "velocity.placeholder"
             placeholders.append({"nodeId": nid, "originalTool": macro or "(embedded macro)"})
+            unresolved_macros.append({"nodeId": nid, "macro": macro or "(embedded macro)",
+                                      "label": label})
             continue
 
         tool = TOOL_MAP.get(short)
@@ -1138,6 +1141,7 @@ def convert(xml_bytes: bytes | str, macros: "dict[str, bytes] | None" = None) ->
         issues = [m for m in issues
                   if not re.search(r"(MacroInput|MacroOutput|ControlParam)", m)]
 
+    _promote_file_macros(nodes, edges, unresolved_macros, issues, placeholders, unresolved)
     _space_layout(nodes)
 
     return {"nodes": nodes, "edges": edges, "issues": issues,
@@ -1180,6 +1184,55 @@ def _space_layout(nodes: list) -> None:
                     moved = True
         placed.append(n)
 
+
+
+def _promote_file_macros(nodes: list, edges: list, unresolved: list,
+                         issues: list, placeholders: list, unresolved_inputs: list) -> None:
+    """A missing macro fed by a Directory listing READS those files: import it as a
+    Dynamic Input so the workflow can run, instead of a pass-through that would
+    hand the listing itself to the tools downstream."""
+    if not unresolved:
+        return
+    by_id = {n["id"]: n for n in nodes}
+    incoming: dict = {}
+    for e in edges:
+        incoming.setdefault(e["target"], []).append(e["source"])
+
+    def from_directory(nid: str, depth: int = 0) -> bool:
+        if depth > 12:
+            return False
+        for src in incoming.get(nid, []):
+            n = by_id.get(src)
+            if n is None:
+                continue
+            if n.get("toolId") == "velocity.directory":
+                return True
+            if from_directory(src, depth + 1):
+                return True
+        return False
+
+    for u in unresolved:
+        nid = u["nodeId"]
+        node = by_id.get(nid)
+        if node is None or not from_directory(nid):
+            continue
+        node["toolId"] = "velocity.dynamicinput"
+        node["config"] = {
+            "sources": [], "unionBy": "position", "filenameField": "FileName",
+            "originalTool": u["label"], "originalPlugin": u["macro"],
+            "importNotes": [
+                f"{u['label']} read the files a Directory tool listed; a .yxmd cannot "
+                f"carry the macro itself. It is imported as a Dynamic Input — add the "
+                f"same folder's files below and the workflow runs. Columns are matched "
+                f"by POSITION, so a file whose heading is spelled differently still "
+                f"lands in the right field."],
+        }
+        issues[:] = [m for m in issues if not m.startswith(f"Tool {nid}:")]
+        issues.append(f"Tool {nid}: {u['label']} reads the files a Directory tool lists, "
+                      f"so it was imported as a Dynamic Input. Add that folder's files to it.")
+        placeholders[:] = [p_ for p_ in placeholders if p_.get("nodeId") != nid]
+        unresolved_inputs.append({"nodeId": nid, "path": u["macro"], "sheet": "",
+                                  "kind": "files"})
 
 def _build_config(tool: str, short: str, plugin: str, c: ET.Element, nid: str,
                   issues: list[str], unresolved: list[dict],

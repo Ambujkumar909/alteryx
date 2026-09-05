@@ -188,6 +188,13 @@ class CompileError(Exception):
     pass
 
 
+def DATASET_NAME(source: str) -> str:      # noqa: N802 - replaced by the app
+    """The original file name of an uploaded dataset, for the file-name column a
+    Dynamic Input adds. The app installs the real lookup at import; on its own the
+    engine has no catalogue, so the id stands in."""
+    return ""
+
+
 class Compiler:
     def __init__(self, workflow: dict, resolve_source: Callable[[str], str],
                  probe: "Callable[[str, bool], list[dict]] | None" = None,
@@ -356,6 +363,50 @@ class Compiler:
             if lim > 0:
                 sql = f"SELECT * FROM ({sql}) LIMIT {lim}"
             return sql
+
+        if tool == "velocity.dynamicinput":
+            # Alteryx Dynamic Input / a "read every file" batch macro: many uploaded
+            # files read as ONE stream. Designer's batch macros over a Directory
+            # listing do exactly this, and a .yxmd cannot carry the macro itself.
+            srcs = [s_ for s_ in (cfg.get("sources") or []) if str(s_).strip()]
+            if not srcs:
+                raise CompileError(
+                    "Dynamic Input has no files. Add the files it should read "
+                    "(the folder the original workflow enumerated).")
+            cfg_names = cfg.get("names") if isinstance(cfg.get("names"), dict) else {}
+            names = [str(cfg_names.get(s_) or DATASET_NAME(str(s_)) or s_) for s_ in srcs]
+            ff = cfg.get("filenameField")
+            by_name = str(cfg.get("unionBy") or "position").lower() == "name"
+            parts: list[str] = []
+            canon: list[str] = []
+            for i, s_ in enumerate(srcs):
+                src = self.resolve(str(s_))
+                cols: list[str] = []
+                if self.probe is not None:
+                    try:
+                        cols = [m["name"] for m in self.probe(f"SELECT * FROM {src}")]
+                    except Exception:  # noqa: BLE001 - unreadable: let the union try
+                        cols = []
+                if by_name or not cols:
+                    sel = "*"
+                else:
+                    # POSITIONAL union, which is what a file-fixer macro does: the
+                    # first file's headings are canonical, so a month whose 14th
+                    # column is spelled differently still lands in the same field.
+                    if not canon:
+                        canon = cols
+                    pick = [f"{q(c)} AS {q(canon[j])}" for j, c in enumerate(cols[:len(canon)])]
+                    pick += [f"NULL AS {q(canon[j])}" for j in range(len(cols), len(canon))]
+                    sel = ", ".join(pick) if pick else "*"
+                one = f"SELECT {sel} FROM {src}"
+                if ff:
+                    lit = (names[i] or str(s_)).replace("'", "''")
+                    one = f"SELECT *, '{lit}' AS {q(ff)} FROM ({one})"
+                parts.append(one)
+            glue = " UNION ALL BY NAME " if by_name else " UNION ALL "
+            sql = glue.join(f"({p_})" for p_ in parts) if len(parts) > 1 else parts[0]
+            lim = int(cfg.get("limit", 0) or 0)
+            return f"SELECT * FROM ({sql}) LIMIT {lim}" if lim > 0 else sql
 
         if tool == "velocity.textinput":
             return "SELECT NULL WHERE FALSE"  # handled client-side; placeholder
@@ -592,10 +643,20 @@ class Compiler:
             return f"SELECT * FROM ({t}) t CROSS JOIN ({s}) s"
 
         if tool == "velocity.findreplace":
-            # Alteryx Find Replace: F input looked up against R. ONE best match per
-            # F row (longest find value, then R input order) via LEFT JOIN LATERAL —
-            # the old LEFT JOIN duplicated F rows whenever R matched more than once.
-            # Matching uses contains()/starts_with() (literal-safe: no LIKE wildcards).
+            # Alteryx Find Replace: F input looked up against R. ONE match per F
+            # row: the LONGEST find value, and among equal values the LAST R row —
+            # the SM consignee mapping lists 'DE DOT ARCHITECTS ...' twice and
+            # Alteryx's output carries the second one's customer. Matching is
+            # literal (contains/starts_with, no LIKE wildcards).
+            #
+            # Shape: candidates are gathered by hash joins wherever the mode allows
+            # — an exact-equality pass (the whole field IS a find value, always the
+            # longest possible match) and, for whole-word 'any part', a token pass
+            # (split the field on non-word characters and join the tokens) — and
+            # only the F rows still unmatched go through a per-row substring scan
+            # against the find values a hash join cannot serve. An AWB table of a
+            # million numbers therefore joins in seconds instead of scanning
+            # 2.3M x 1M pairs.
             inp = self.sql_for(*self.inputs(node_id, "input")[0])
             lk = self.sql_for(*self.inputs(node_id, "lookup")[0])
             fld = q(cfg.get("field"))
@@ -603,26 +664,104 @@ class Compiler:
             ci = bool(cfg.get("caseInsensitive", True))
             ww = bool(cfg.get("wholeWord"))
             mm = cfg.get("matchMode", "entire")
+            if mm == "any":          # older imports wrote Alteryx's FindAny as "any"
+                mm = "anypart"
             mode = cfg.get("mode", "append")
 
-            fstr = f"CAST(f.{fld} AS VARCHAR)"
-            rstr = f"CAST(r.{fval} AS VARCHAR)"
-            lhs = f"lower({fstr})" if ci else fstr
-            rhs = f"lower({rstr})" if ci else rstr
-            if mm == "beginning":
-                on = (f"starts_with(' ' || {lhs} || ' ', ' ' || {rhs} || ' ')" if ww
-                      else f"starts_with({lhs}, {rhs})")
-            elif mm == "anypart":
-                on = (f"contains(' ' || {lhs} || ' ', ' ' || {rhs} || ' ')" if ww
-                      else f"contains({lhs}, {rhs})")
-            else:
-                on = f"{lhs} = {rhs}"
-            lat = (f"LEFT JOIN LATERAL (SELECT r.*, {rstr} AS __fv FROM __fr_r r WHERE {on} "
-                   f"ORDER BY length({rstr}) DESC, r.__ord LIMIT 1) m ON TRUE")
-            base = f"WITH __fr_r AS (SELECT *, row_number() OVER () AS __ord FROM ({lk}))"
-            # F row order must survive the lateral join (Alteryx preserves input order)
-            inp = f"SELECT *, row_number() OVER () AS __fr_rn FROM ({inp})"
+            fcols: list[str] = []
+            rcols: list[str] = []
+            ftypes: dict[str, str] = {}
+            rtypes: dict[str, str] = {}
+            if self.probe is not None:
+                try:
+                    fm = self.probe(inp)
+                    rm = self.probe(lk)
+                    fcols = [m["name"] for m in fm]
+                    rcols = [m["name"] for m in rm]
+                    ftypes = {m["name"].lower(): str(m.get("type") or "") for m in fm}
+                    rtypes = {m["name"].lower(): str(m.get("type") or "") for m in rm}
+                except Exception:  # noqa: BLE001
+                    fcols, rcols = [], []
+
+            def as_text(expr: str, typ: str) -> str:
+                # Alteryx renders a whole-number Double as '1003013', never
+                # '1003013.0' — an AWB stored as a number in one month's Excel and
+                # as text in another must still find the same mapping row.
+                if typ in ("float", "double", "decimal"):
+                    return (f"CASE WHEN {expr} IS NULL THEN NULL "
+                            f"WHEN {expr} = trunc({expr}) AND abs({expr}) < 1e15 "
+                            f"THEN CAST(CAST({expr} AS BIGINT) AS VARCHAR) "
+                            f"ELSE CAST({expr} AS VARCHAR) END")
+                return f"CAST({expr} AS VARCHAR)"
+
+            fstr = as_text(f"f.{fld}", ftypes.get((cfg.get("field") or "").lower(), ""))
+            rstr = as_text(f"r.{fval}", rtypes.get((cfg.get("findValue") or cfg.get("field") or "").lower(), ""))
+            fold = (lambda x: f"lower({x})") if ci else (lambda x: x)
+
+            def rx_escape(expr: str) -> str:
+                esc = expr
+                for ch in "\\.^$*+?()[]{}|":
+                    if ch == "\\":
+                        esc = f"replace({esc}, '\\', '\\\\')"
+                    else:
+                        esc = f"replace({esc}, '{ch}', '\\{ch}')"
+                return esc
+
+            NW = "[^A-Za-z0-9_]"
+            # The match depends only on the field TEXT, so it is resolved once per
+            # DISTINCT value (__v) and joined back by that value. Nothing here
+            # relies on a row number surviving two evaluations of a CTE — DuckDB
+            # may inline a CTE per reference and renumber it — and the consignee
+            # lookup resolves ~50k texts instead of 446k rows.
+            r_all = (f"SELECT *, row_number() OVER () AS __ord, {rstr} AS __fv, {fold(rstr)} AS __fk "
+                     f"FROM ({lk}) r WHERE {rstr} IS NOT NULL AND {rstr} <> ''")
+            f_all = f"SELECT *, row_number() OVER () AS __fr_rn, {fold(fstr)} AS __ff FROM ({inp}) f"
+            v_all = "SELECT DISTINCT __ff FROM __f WHERE __ff IS NOT NULL"
+            exact = "SELECT v.__ff, r.* FROM __v v JOIN __r r ON r.__fk = v.__ff"
+            cands = [exact]
+            unmatched = "SELECT v.__ff FROM __v v WHERE NOT EXISTS (SELECT 1 FROM __r r WHERE r.__fk = v.__ff)"
+            if mm == "anypart":
+                if ww:
+                    simple = "regexp_matches(r.__fk, '^[A-Za-z0-9_]+$')"
+                    cands.append(
+                        "SELECT t.__ff, r.* FROM (SELECT v.__ff, "
+                        f"unnest(regexp_split_to_array(v.__ff, '{NW}+')) AS w "
+                        f"FROM ({unmatched}) v) t JOIN __r r ON r.__fk = t.w AND {simple}")
+                    cands.append(
+                        f"SELECT v.__ff, r.* FROM ({unmatched}) v, __r r WHERE NOT {simple} AND "
+                        f"regexp_matches(v.__ff, '(^|{NW})' || {rx_escape('r.__fk')} || '($|{NW})')")
+                else:
+                    cands.append(f"SELECT v.__ff, r.* FROM ({unmatched}) v, __r r "
+                                 f"WHERE contains(v.__ff, r.__fk)")
+            elif mm == "beginning":
+                if ww:
+                    cands.append(
+                        f"SELECT v.__ff, r.* FROM ({unmatched}) v, __r r WHERE "
+                        f"regexp_matches(v.__ff, '^' || {rx_escape('r.__fk')} || '($|{NW})')")
+                else:
+                    cands.append(f"SELECT v.__ff, r.* FROM ({unmatched}) v, __r r "
+                                 f"WHERE starts_with(v.__ff, r.__fk)")
+            best = (f"SELECT * FROM ({' UNION ALL '.join(cands)}) c "
+                    f"QUALIFY row_number() OVER (PARTITION BY c.__ff "
+                    f"ORDER BY length(c.__fv) DESC, c.__ord DESC) = 1")
+            # __r MATERIALIZED: read once, so __ord (the last-wins tie-break) is
+            # the lookup's real row order in every pass.
+            # __f MATERIALIZED too: it is referenced twice (__v and the final join)
+            # and DuckDB inlines a plain CTE per reference — three chained lookups
+            # then re-ran an 80-second upstream pipeline 2^3 times.
+            base = (f"WITH __r AS MATERIALIZED ({r_all}), __f AS MATERIALIZED ({f_all}), "
+                    f"__v AS ({v_all}), __m AS ({best})")
+            frm = "FROM __f f LEFT JOIN __m m ON m.__ff = f.__ff"
             tail = "ORDER BY f.__fr_rn"
+            # Two Find Replace tools in one chain nest these CTEs inside each
+            # other, and DuckDB rejects a duplicate alias — so the names carry the
+            # node id. Column names (__ff, __fv, __ord ...) are scoped per SELECT.
+            import re as _re
+            _tag = _re.sub(r"\W", "_", str(node_id))
+            for _n in ("__r", "__f", "__v", "__m"):
+                _pat = r"\b" + _n + r"\b"
+                base = _re.sub(_pat, f"{_n}_{_tag}", base)
+                frm = _re.sub(_pat, f"{_n}_{_tag}", frm)
 
             if mode == "replace":
                 rep = q(cfg.get("replaceField") or cfg.get("findValue"))
@@ -636,22 +775,17 @@ class Compiler:
                 else:  # anypart
                     multi = bool(cfg.get("multiFound"))
                     if ww:
-                        # word-boundary replace via anchored regex (find value escaped)
-                        esc = "m.__fv"
-                        for ch in "\\.^$*+?()[]{}|":
-                            esc = f"replace({esc}, '{ch}', '\\{ch}')" if ch != "\\" else f"replace({esc}, '\\', '\\\\')"
-                        pat = ("'(?i)' || " if ci else "") + f"'(^| )' || {esc} || '( |$)'"
+                        pat = (("'(?i)' || " if ci else "")
+                               + f"'(^|{NW})' || {rx_escape('m.__fv')} || '($|{NW})'")
                         flags = "'g'" if multi else "''"
                         val = (f"CASE WHEN m.__fv IS NOT NULL THEN "
                                f"regexp_replace({mfld}, {pat}, '\\1' || {repv} || '\\2', {flags}) "
                                f"ELSE {mfld} END")
                     elif multi:
                         if ci:
-                            esc = "m.__fv"
-                            for ch in "\\.^$*+?()[]{}|":
-                                esc = f"replace({esc}, '{ch}', '\\{ch}')" if ch != "\\" else f"replace({esc}, '\\', '\\\\')"
                             val = (f"CASE WHEN m.__fv IS NOT NULL THEN "
-                                   f"regexp_replace({mfld}, '(?i)' || {esc}, {repv}, 'g') ELSE {mfld} END")
+                                   f"regexp_replace({mfld}, '(?i)' || {rx_escape('m.__fv')}, {repv}, 'g') "
+                                   f"ELSE {mfld} END")
                         else:
                             val = (f"CASE WHEN m.__fv IS NOT NULL THEN "
                                    f"replace({mfld}, m.__fv, {repv}) ELSE {mfld} END")
@@ -661,21 +795,13 @@ class Compiler:
                         val = (f"CASE WHEN m.__fv IS NOT NULL AND {pos} > 0 THEN "
                                f"substr({mfld}, 1, {pos} - 1) || {repv} || "
                                f"substr({mfld}, {pos} + length(m.__fv)) ELSE {mfld} END")
-                return f"{base} SELECT f.* EXCLUDE (__fr_rn) REPLACE ({val} AS {fld}) FROM ({inp}) f {lat} {tail}"
+                return f"{base} SELECT f.* EXCLUDE (__fr_rn, __ff) REPLACE ({val} AS {fld}) {frm} {tail}"
 
             # append mode: chosen R fields (or all but the find column), collision-safe
             want_raw = cfg.get("appendFields") or []
             if isinstance(want_raw, str):
                 want_raw = [x.strip() for x in want_raw.split(",")]
             want = [c for c in want_raw if c]
-            fcols: list[str] = []
-            rcols: list[str] = []
-            if self.probe is not None:
-                try:
-                    fcols = [m["name"] for m in self.probe(inp)]
-                    rcols = [m["name"] for m in self.probe(lk)]
-                except Exception:  # noqa: BLE001
-                    fcols, rcols = [], []
             if not want:
                 fv_name = (cfg.get("findValue") or cfg.get("field") or "").lower()
                 want = [c for c in rcols if c.lower() != fv_name] if rcols else []
@@ -693,7 +819,7 @@ class Compiler:
                         k2 += 1
                 taken.add(name.lower())
                 sels.append(f"m.{q(c)} AS {q(name)}")
-            return f"{base} SELECT f.* EXCLUDE (__fr_rn), {', '.join(sels)} FROM ({inp}) f {lat} {tail}"
+            return f"{base} SELECT f.* EXCLUDE (__fr_rn, __ff), {', '.join(sels)} {frm} {tail}"
 
         if tool == "velocity.joinmulti":
             # Alteryx Join Multiple: FULL OUTER by default ("only output records that

@@ -369,6 +369,13 @@ def rtf_to_text(rtf: str) -> str:
 
 # ------------------------------------------------------------ per-tool ------
 
+def _vtype(t: "str | None") -> "str | None":
+    """Alteryx field type -> Velocity type word. Only 'Float' needs care: it is a
+    4-byte single, and Velocity's own 'float' means DOUBLE, so it becomes the
+    explicit 'float32' (REAL) — the SM Weight sums round exactly like Designer's."""
+    return "float32" if (t or "").strip() == "Float" else t
+
+
 def _cfg_select(c: ET.Element) -> dict:
     """AlteryxSelect -> velocity.select grid (order / keep / rename / type)."""
     order: list[str] = []
@@ -384,7 +391,7 @@ def _cfg_select(c: ET.Element) -> dict:
         if f.get("rename") and f.get("rename") != name:
             entry["rename"] = f.get("rename")
         if f.get("type"):
-            entry["type"] = f.get("type")     # sqltype() understands Alteryx names
+            entry["type"] = _vtype(f.get("type"))     # sqltype() understands Alteryx names
         cols[name] = entry
     return {"grid": {"order": order, "cols": cols}, "unknown": unknown}
 
@@ -442,7 +449,7 @@ def _cfg_formula(c: ET.Element) -> dict:
         out.append({
             "target": target,
             "expression": expr,
-            "type": f.get("type") or "auto",
+            "type": _vtype(f.get("type")) or "auto",
             "enabled": (f.get("enabled", "true").lower() != "false"),
         })
     if not out:  # single-formula (older) layout

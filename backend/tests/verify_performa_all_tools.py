@@ -122,9 +122,18 @@ ws = wb['Performa']
 it = ws.iter_rows(values_only=True)
 HDR = [str(h).replace('\r\n', '\n') if h is not None else f'col{i}'
        for i, h in enumerate(next(it))]
-RAW = [{HDR[i]: cell_norm(v) for i, v in enumerate(r)} for r in it
+RAW = [{HDR[i]: v for i, v in enumerate(r)} for r in it
        if any(v is not None and str(v).strip() for v in r)]
 wb.close()
+# Excel error cells read like Alteryx: the text ('#N/A') survives in a TEXT column,
+# but in an otherwise numeric column an error is a missing value.
+from verify_real_data import EXCEL_ERRORS  # noqa: E402
+for _h in HDR:
+    _col = [r.get(_h) for r in RAW]
+    if not any(isinstance(v, str) and v not in EXCEL_ERRORS for v in _col):
+        for r in RAW:
+            if isinstance(r.get(_h), str) and r[_h] in EXCEL_ERRORS:
+                r[_h] = None
 
 # ------------------------------------------------- generic per-tool checkers
 

@@ -28,9 +28,17 @@ def sqltype(t: str) -> str:
     """Velocity type name -> DuckDB type. Alteryx's own type vocabulary is accepted
     too, so a converted .yxmd keeps its declared field types instead of silently
     collapsing every Double/Int32/V_WString to VARCHAR."""
+    # Alteryx "Float" is a 4-byte single: the SM workflow retypes Weight to it,
+    # so every weight is rounded to float32 before the Summarize sums it (3.2+4.7+2.1
+    # = 9.99999976 < 10 -> the group is dropped) and its output prints 6739.4399.
+    # Velocity's own "float" is DOUBLE; only the exact Alteryx spelling (or the
+    # explicit float32/real words) selects REAL.
+    if (t or "").strip() == "Float":
+        return "REAL"
     return {
         # Velocity vocabulary (what the Select grid emits)
         "string": "VARCHAR", "int": "BIGINT", "float": "DOUBLE",
+        "float32": "REAL", "real": "REAL",
         "decimal": "DECIMAL(38,4)", "bool": "BOOLEAN", "date": "DATE",
         "datetime": "TIMESTAMP",
         # Alteryx vocabulary (what a .yxmd SelectField/FormulaField declares)
@@ -41,9 +49,15 @@ def sqltype(t: str) -> str:
     }.get((t or "").strip().lower(), "VARCHAR")
 
 
-# coerce a possibly-formatted numeric column ($1,234.56 / 1 234) to DOUBLE for math
+# coerce a possibly-formatted numeric column ($1,234.56 / 1 234) to DOUBLE for math.
+# A numeric column is cast directly: the old VARCHAR round-trip printed a REAL
+# (Alteryx Float) 3.2f back as '3.2' and re-read it as the double 3.2, silently
+# undoing the single-precision rounding Designer applies before it sums. Only a
+# value that is not a plain number falls back to stripping currency marks.
 def numx(c: str) -> str:
-    return f"TRY_CAST(regexp_replace(CAST({q(c)} AS VARCHAR), '[$,€£₹\\s]', '', 'g') AS DOUBLE)"
+    col = q(c)
+    return (f"COALESCE(TRY_CAST({col} AS DOUBLE), "
+            f"TRY_CAST(regexp_replace(CAST({col} AS VARCHAR), '[$,€£₹\\s]', '', 'g') AS DOUBLE))")
 
 
 # supported explicit date layouts -> strptime pattern

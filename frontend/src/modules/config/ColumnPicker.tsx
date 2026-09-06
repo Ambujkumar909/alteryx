@@ -6,6 +6,7 @@ const typeGlyph: Record<DType, string> = {
   string: 'Aa',
   int: '#',
   float: '#.',
+  float32: '#.',
   decimal: '$',
   bool: 'T/F',
   date: '📅',

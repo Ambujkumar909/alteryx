@@ -14,7 +14,9 @@ way the dialog writes them, then:
   4. runs the final node twice and demands identical results (determinism),
   5. runs the Output Data tool the way the Download button does (one request,
      up to 1,000,000 rows) and checks it carries the whole result,
-  6. checks the error a user sees when the AWB mapping is left unbound.
+  6. checks the error a user sees when the AWB mapping is left unbound,
+  7. with the REAL AWB mapping on disk, demands the Alteryx output EXACTLY
+     (441,754 rows, every row identical).
 
 Skips (exit 0) when the real files are not on this machine.
 """
@@ -317,6 +319,27 @@ if os.path.exists(SYN) and os.path.exists(EXP):
 else:
     print('  (AWB synthetic mapping not available: set VELOCITY_SM_SCRATCH to the folder holding '
           'AWB Mapping SYNTH.xlsx + awb_expected.json)')
+
+# ------------------------------------------- 7. the REAL AWB mapping ----------
+T = 'The real AWB mapping (exact Alteryx output)'
+REAL_AWB = os.path.join(ROOT, 'AWB Mapping Jul25 to July26.xlsx')
+if os.path.exists(REAL_AWB):
+    wf['nodes'] = [x for x in wf['nodes'] if x['id'] not in ('EXP', 'J', 'GOT', 'MIS', 'KEEP', 'NN')]
+    wf['edges'] = [e for e in wf['edges'] if e['source'] not in ('EXP', 'J', 'GOT')
+                   and e['target'] not in ('J', 'GOT', 'MIS', 'KEEP', 'NN')]
+    nodes['30']['config']['source'] = f"upload:{cached_upload('awb:real', REAL_AWB)}"
+    S.check(T, 'Select 3 retypes Weight to Alteryx Float (4-byte)',
+            nodes['3']['config']['grid']['cols']['Weight'].get('type'), 'float32')
+    t = time.time()
+    rr = run('71', 'output', 2_000_000)
+    TIMES['final node, real AWB mapping'] = time.time() - t
+    RF = Counter(key(row, COLS) for row in rr['rows'])
+    S.check(T, 'row count equals Alteryx exactly', rr['total'], 441754)
+    S.check(T, 'EVERY row identical to Alteryx (all 11 columns, weights to 4 decimals)',
+            (sum((EF - RF).values()), sum((RF - EF).values())), (0, 0),
+            note=f"{sum((EF & RF).values()):,} identical")
+else:
+    print('  (real AWB mapping not on disk: AWB Mapping Jul25 to July26.xlsx)')
 
 print('\nTIMES:')
 for k, v in TIMES.items():

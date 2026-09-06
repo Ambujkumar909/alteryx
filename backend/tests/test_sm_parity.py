@@ -264,4 +264,42 @@ S.run(T, 'a book without error cells keeps its numeric column', lambda:
       _types(CLEAN).get('Amount') in ('int', 'float'), True)
 S.run(T, 'a book without error cells keeps its values', lambda: _col(CLEAN, 'ParentCode'), ['108677', '2', None, '4', '101490M'])
 
+# ---------------------------------------------------- Alteryx Float (4-byte) --
+# Select 3 of the SM workflow retypes Weight to Alteryx's Float. Designer rounds
+# every value to single precision before the Summarize sums them, so 3.2+4.7+2.1
+# is 9.99999976 (< 10: the group is dropped) and totals print like 6739.4399.
+# Velocity's own 'float' stays DOUBLE; only Alteryx's spelling / 'float32' is REAL.
+T = 'Select · Alteryx Float is 4-byte (float32)'
+W = upload_csv('weights.csv', 'k,Weight\na,3.2\na,4.7\na,2.1\nb,6739.44\n')
+
+
+def _sum(typ):
+    w = WF()
+    s = w.src(W)
+    sel = w.node('velocity.select', {'grid': {'order': ['k', 'Weight'],
+                                              'cols': {'k': {'keep': True}, 'Weight': {'keep': True, 'type': typ}}}})
+    agg = w.node('velocity.summarize', {'groupBy': ['k'], 'aggs': [{'column': 'Weight', 'fn': 'sum', 'as': 'Weight'}]})
+    w.edge(s, sel)
+    w.edge(sel, agg)
+    return {r['k']: r['Weight'] for r in rows_of(w.run(agg))}
+
+
+def _imported_type():
+    from app import yxmd
+    doc = (b'<AlteryxDocument><Nodes><Node ToolID="1">'
+           b'<GuiSettings Plugin="AlteryxBasePluginsGui.AlteryxSelect.AlteryxSelect"/>'
+           b'<Properties><Configuration><SelectFields>'
+           b'<SelectField field="Weight" selected="True" type="Float" size="4"/>'
+           b'<SelectField field="Amt" selected="True" type="Double" size="8"/>'
+           b'</SelectFields></Configuration></Properties></Node></Nodes><Connections/></AlteryxDocument>')
+    cols = yxmd.convert(doc)['nodes'][0]['config']['grid']['cols']
+    return cols['Weight'].get('type'), cols['Amt'].get('type')
+
+
+S.run(T, 'importer: Alteryx Float becomes float32, Double stays Double', _imported_type, ('float32', 'Double'))
+S.run(T, 'float32 sum of 3.2+4.7+2.1 lands just under 10, like Designer', lambda: _sum('float32')['a'] < 10, True)
+S.run(T, "Velocity's own float (DOUBLE) sums to exactly 10", lambda: _sum('float')['a'], 10.0)
+S.run(T, 'a float32 6739.44 prints as Designer prints it', lambda: round(_sum('float32')['b'], 4), 6739.4399)
+S.run(T, 'the Alteryx spelling "Float" is honoured too', lambda: _sum('Float')['a'] < 10, True)
+
 sys.exit(1 if S.summary() else 0)

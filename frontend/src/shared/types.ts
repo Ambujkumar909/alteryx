@@ -6,6 +6,7 @@ export type DType =
   | 'string'
   | 'int'
   | 'float'
+  | 'float32'   // Alteryx 'Float': 4-byte single, kept so sums round like Designer's
   | 'decimal'
   | 'bool'
   | 'date'

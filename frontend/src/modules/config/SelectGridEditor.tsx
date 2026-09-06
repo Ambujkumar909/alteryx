@@ -16,7 +16,7 @@ interface Props {
   onChange: (v: SelectValue) => void;
 }
 
-const TYPES = ['string', 'int', 'float', 'decimal', 'bool', 'date', 'datetime'];
+const TYPES = ['string', 'int', 'float', 'float32', 'decimal', 'bool', 'date', 'datetime'];
 
 export function SelectGridEditor({ schema, value, onChange }: Props) {
   if (!schema.length) return <div className="v-config-hint">Connect an input to configure columns.</div>;

@@ -224,11 +224,15 @@ def _book(with_error):
     wb = Workbook()
     ws = wb.active
     ws.title = 'Sheet1'
-    ws.append(['Consignee', 'ParentCode', 'Weight'])
-    ws.append(['A', 108677, 1.5])
-    ws.append(['B', '#N/A' if with_error else 2, 2.5])
-    ws.append(['C', None, 3.5])
-    ws.append(['D', '#DIV/0!' if with_error else 4, 4.5])
+    # ParentCode mixes codes and text ('101490M') like the real mapping -> a TEXT
+    # column, where Alteryx keeps '#N/A'. Amount is numeric apart from the error
+    # -> the error is a missing value and the column stays numeric.
+    ws.append(['Consignee', 'ParentCode', 'Weight', 'Amount'])
+    ws.append(['A', 108677, 1.5, 10])
+    ws.append(['B', '#N/A' if with_error else 2, 2.5, '#N/A' if with_error else 20])
+    ws.append(['C', None, 3.5, 30])
+    ws.append(['D', '#DIV/0!' if with_error else 4, 4.5, 40])
+    ws.append(['E', '101490M', 5.5, 50])
     if with_error:
         assert ws['B3'].data_type == 'e' and ws['B5'].data_type == 'e', 'openpyxl must write t="e" cells'
     buf = io.BytesIO()
@@ -251,9 +255,13 @@ S.run(T, '#N/A arrives as the text #N/A (Alteryx)', lambda: _col(ERR, 'ParentCod
 S.run(T, '#DIV/0! arrives as its text too', lambda: _col(ERR, 'ParentCode')[3], '#DIV/0!')
 S.run(T, 'a real blank cell is still NULL', lambda: _col(ERR, 'ParentCode')[2], None)
 S.run(T, 'numbers in that column render without .0 (Alteryx shows 108677)', lambda: _col(ERR, 'ParentCode')[0], '108677')
-S.run(T, 'other columns are untouched', lambda: _col(ERR, 'Weight'), [1.5, 2.5, 3.5, 4.5])
+S.run(T, 'other columns are untouched', lambda: _col(ERR, 'Weight'), [1.5, 2.5, 3.5, 4.5, 5.5])
+S.run(T, 'the text code survives beside the error', lambda: _col(ERR, 'ParentCode')[4], '101490M')
+S.run(T, 'an error in an otherwise NUMERIC column is a missing value', lambda: _col(ERR, 'Amount')[1], None)
+S.run(T, 'and that column stays numeric', lambda: _types(ERR).get('Amount') in ('int', 'float'), True)
+S.run(T, 'its other values are intact', lambda: [_col(ERR, 'Amount')[i] for i in (0, 2, 3, 4)], [10, 30, 40, 50])
 S.run(T, 'a book without error cells keeps its numeric column', lambda:
-      _types(CLEAN).get('ParentCode') in ('int', 'float'), True)
-S.run(T, 'a book without error cells keeps its values', lambda: _col(CLEAN, 'ParentCode'), [108677, 2, None, 4])
+      _types(CLEAN).get('Amount') in ('int', 'float'), True)
+S.run(T, 'a book without error cells keeps its values', lambda: _col(CLEAN, 'ParentCode'), ['108677', '2', None, '4', '101490M'])
 
 sys.exit(1 if S.summary() else 0)

@@ -38,7 +38,9 @@ function exportXlsx(table: Table, base: string): void {
   const ws = XLSX.utils.json_to_sheet(table.rows, { header: cols });
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'Sheet1');
-  const out = XLSX.write(wb, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
+  // compression: SheetJS writes an uncompressed zip by default — the 439k-row SM
+  // output came out at 209 MB against Alteryx's ~30 MB for the same rows.
+  const out = XLSX.write(wb, { type: 'array', bookType: 'xlsx', compression: true }) as ArrayBuffer;
   downloadBlob(`${base}.xlsx`, new Blob([out], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
 }
 

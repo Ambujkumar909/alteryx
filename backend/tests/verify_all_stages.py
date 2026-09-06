@@ -113,9 +113,18 @@ def main() -> int:
     it = ws.iter_rows(values_only=True)
     hdr = [str(h).replace('\r\n', '\n') if h is not None else f'col{i}'
            for i, h in enumerate(next(it))]
-    raw_rows = [[cell_norm(v) for v in r] for r in it
+    raw_rows = [list(r) for r in it
                 if any(v is not None and str(v).strip() for v in r)]
     wb.close()
+    # Excel error cells read like Alteryx: the text ('#N/A') survives in a TEXT
+    # column, but in an otherwise numeric column an error is a missing value.
+    from verify_real_data import EXCEL_ERRORS
+    for ci in range(max(len(r) for r in raw_rows)):
+        col = [r[ci] if ci < len(r) else None for r in raw_rows]
+        if not any(isinstance(v, str) and v not in EXCEL_ERRORS for v in col):
+            for r in raw_rows:
+                if ci < len(r) and isinstance(r[ci], str) and r[ci] in EXCEL_ERRORS:
+                    r[ci] = None
     S.check('Ingest', 'sheet rows', len(raw_rows), 2988)
 
     # ---------------------------------------------------- stage: ingest 37 ---

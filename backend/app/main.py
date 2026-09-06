@@ -1185,6 +1185,18 @@ def ingest_excel(
                     v = v.replace("\r\n", "\n").replace("\r", "\n")
             cols[i].append(v)
 
+    # Excel error cells: Alteryx carries the text ('#N/A') through a TEXT field
+    # (the SM consignee mapping's ParentCode reaches the output as '#N/A'), but
+    # in a column that is otherwise numeric an error is just a missing value —
+    # keeping the text there would turn the whole column into strings.
+    _ERR = {"#N/A", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#NULL!", "#GETTING_DATA"}
+    if errs:
+        for i in range(width):
+            col = cols[i]
+            if not any(isinstance(v, str) and v in _ERR for v in col):
+                continue
+            if not any(isinstance(v, str) and v not in _ERR for v in col):
+                cols[i] = [None if (isinstance(v, str) and v in _ERR) else v for v in col]
     arrays = []
     for i in range(width):
         try:

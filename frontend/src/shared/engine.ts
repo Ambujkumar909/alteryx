@@ -209,6 +209,30 @@ const TRANSFORMS: Record<string, Transform> = {
 
   'velocity.textinput': (_i, cfg) => ({ output: parseCSV((cfg.csv as string) || '') }),
 
+  // Dynamic Input (offline preview): every listed file as one stream, columns by
+  // position of the first file, optional file-name column. The engine does the
+  // real read; this only keeps schemas flowing when the backend is unreachable.
+  'velocity.dynamicinput': (_i, cfg) => {
+    const srcs = ((cfg.sources as string[]) || []).map((x) => String(x));
+    const names = (cfg.names as Record<string, string>) || {};
+    const fn = String(cfg.filenameField || '');
+    const tables = srcs.map((id) => getUpload(id) ?? getUpload(`upload:${id}`) ?? getRealDataset(id));
+    const first = tables.find((t) => t && t.schema.length);
+    if (!first) return { output: EMPTY_TABLE };
+    const schema = [...first.schema, ...(fn ? [{ name: fn, type: 'string' as DType }] : [])];
+    const rows: Row[] = [];
+    tables.forEach((t, k) => {
+      if (!t) return;
+      for (const r of t.rows) {
+        const o: Row = {};
+        first.schema.forEach((c, j) => { o[c.name] = r[t.schema[j]?.name ?? ''] ?? null; });
+        if (fn) o[fn] = names[srcs[k]!] ?? srcs[k]!;
+        rows.push(o);
+      }
+    });
+    return { output: { schema, rows } };
+  },
+
   'velocity.output': (inputs) => ({ output: firstInput(inputs) }),
   'velocity.browse': (inputs) => ({ output: firstInput(inputs) }),
 

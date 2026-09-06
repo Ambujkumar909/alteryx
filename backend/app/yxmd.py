@@ -1198,18 +1198,28 @@ def _promote_file_macros(nodes: list, edges: list, unresolved: list,
     for e in edges:
         incoming.setdefault(e["target"], []).append(e["source"])
 
-    def from_directory(nid: str, depth: int = 0) -> bool:
+    def directories_of(nid: str, depth: int = 0) -> list:
+        """Directory tools upstream of nid (through Filter/Select-style pass-throughs)."""
+        return [d for d, _ in listing_chain(nid, depth)]
+
+    def listing_chain(nid: str, depth: int = 0) -> list:
+        """(directory id, [ids of the tools between it and nid]) for every Directory
+        upstream of nid."""
         if depth > 12:
-            return False
+            return []
+        out: list = []
         for src in incoming.get(nid, []):
             n = by_id.get(src)
             if n is None:
                 continue
             if n.get("toolId") == "velocity.directory":
-                return True
-            if from_directory(src, depth + 1):
-                return True
-        return False
+                out.append((src, []))
+            for d, mid in listing_chain(src, depth + 1):
+                out.append((d, mid + [src]))
+        return out
+
+    def from_directory(nid: str) -> bool:
+        return bool(directories_of(nid))
 
     for u in unresolved:
         nid = u["nodeId"]
@@ -1233,6 +1243,20 @@ def _promote_file_macros(nodes: list, edges: list, unresolved: list,
         placeholders[:] = [p_ for p_ in placeholders if p_.get("nodeId") != nid]
         unresolved_inputs.append({"nodeId": nid, "path": u["macro"], "sheet": "",
                                   "kind": "files"})
+        # The Directory tool only listed the folder for the macro; its listing is
+        # replaced by the files added to the Dynamic Input, so the import dialog
+        # must not ask for that folder as well.
+        for did, between in listing_chain(nid):
+            unresolved_inputs[:] = [x for x in unresolved_inputs if x.get("nodeId") != did]
+            dn = by_id[did]
+            dn.setdefault("config", {}).setdefault("importNotes", []).append(
+                f"This folder listing fed {u['label']}, now a Dynamic Input (tool {nid}) that "
+                f"reads its files directly — nothing to bind here.")
+            # Switch the listing chain off (as Alteryx skips a disabled container):
+            # a Directory with no folder would otherwise fail every Run, for a
+            # listing nothing consumes any more.
+            for oid in [did] + between:
+                by_id[oid].setdefault("config", {})["disabled"] = True
 
 def _build_config(tool: str, short: str, plugin: str, c: ET.Element, nid: str,
                   issues: list[str], unresolved: list[dict],

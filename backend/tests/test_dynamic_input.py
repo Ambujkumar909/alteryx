@@ -97,6 +97,14 @@ S.check(T, 'and it is listed for binding', any(u['nodeId'] == '82' and u.get('ki
                                                for u in res['unresolvedInputs']), True)
 S.check(T, 'the issue says it reads the listed files',
         any('reads the files' in m for m in res['issues']), True)
+S.check(T, 'the Directory that only listed the folder is NOT asked for as well',
+        [u['nodeId'] for u in res['unresolvedInputs'] if u['nodeId'] == '57'], [])
+S.check(T, 'the Directory tool explains why it needs nothing',
+        any('Dynamic Input' in m for m in by['57']['config'].get('importNotes', [])), True)
+S.check(T, 'the Directory is switched off so a Run never fails on the empty folder',
+        by['57']['config'].get('disabled'), True)
+S.check(T, 'and so is the Filter between it and the Dynamic Input', by['78']['config'].get('disabled'), True)
+S.check(T, 'the Dynamic Input itself stays enabled', by['82']['config'].get('disabled'), None)
 
 # ------------------------------------------------------- import: restraint ---
 # The same missing macro WITHOUT a Directory behind it transforms records; guessing

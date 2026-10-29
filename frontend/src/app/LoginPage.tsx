@@ -1,4 +1,5 @@
 import { useMemo, useRef, useState } from 'react';
+import { BRAND } from '../shared/brand';
 import { Icon } from '../shared/ui/Icon';
 import { useAuth, scorePassword } from '../shared/auth';
 import { useTheme } from '../shared/theme';
@@ -58,12 +59,18 @@ export function LoginPage() {
           {/* Two cut-outs rather than one filtered image: the source PNG has an
               opaque white background, so inverting it for dark mode produced a
               black rectangle instead of a white wordmark. */}
-          <img src="/brand/logo-light.png" alt="D'Decor" className="v-login-logo v-logo-onlight" />
-          <img src="/brand/logo-dark.png" alt="" aria-hidden="true" className="v-login-logo v-logo-ondark" />
+          {BRAND.showLogo ? (
+            <>
+              <img src="/brand/logo-light.png" alt="D'Decor" className="v-login-logo v-logo-onlight" />
+              <img src="/brand/logo-dark.png" alt="" aria-hidden="true" className="v-login-logo v-logo-ondark" />
+            </>
+          ) : (
+            <span className="v-login-wordmark"><Icon name="Zap" size={22} strokeWidth={2.4} /> Velocity</span>
+          )}
         </div>
 
         <div className="v-login-hero">
-          <span className="v-login-eyebrow">Velocity · D'Decor Data Platform</span>
+          <span className="v-login-eyebrow">{BRAND.eyebrow}</span>
           <p className="v-login-lede">
             Velocity is D'Decor's in-house analytics studio — a visual canvas where anyone can
             shape, blend, and model data without writing code, at a speed Alteryx can't touch.
@@ -99,7 +106,7 @@ export function LoginPage() {
               <Icon name="Zap" size={16} strokeWidth={2.4} />
             </span>
             <h2>Sign in to Velocity</h2>
-            <p>Use your D'Decor workspace account</p>
+            <p>{BRAND.signinHint}</p>
           </div>
 
           <div className="v-sso-row">
@@ -125,7 +132,7 @@ export function LoginPage() {
                   setEmail(e.target.value);
                   if (error) clearError();
                 }}
-                placeholder="you@ddecor.com"
+                placeholder={BRAND.emailPlaceholder}
                 spellCheck={false}
                 required
               />
@@ -209,7 +216,7 @@ export function LoginPage() {
         </form>
 
         <footer className="v-login-legal">
-          <span>© {2026} D'Decor Home Fabrics · Velocity</span>
+          <span>© {2026} {BRAND.legal}</span>
           <span className="v-login-legal-links">
             <a href="#" onClick={(e) => e.preventDefault()}>Privacy</a>
             <a href="#" onClick={(e) => e.preventDefault()}>Security</a>

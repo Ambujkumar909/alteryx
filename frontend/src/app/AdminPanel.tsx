@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { BRAND } from '../shared/brand';
 import { Icon } from '../shared/ui/Icon';
 import { useAuth } from '../shared/auth';
 import {
@@ -212,7 +213,7 @@ function CreateUserDialog({ onDone }: { onDone: (r: { email: string; pw?: string
             <div className={`v-newuser-input${email && !emailOk ? ' bad' : ''}`}>
               <Icon name="Mail" size={15} />
               <input value={email} onChange={(e) => setEmail(e.target.value)}
-                placeholder="name@ddecor.com" autoFocus spellCheck={false} />
+                placeholder={BRAND.newUserPlaceholder} autoFocus spellCheck={false} />
               {email && emailOk && <Icon name="Check" size={15} className="v-newuser-ok" />}
             </div>
           </div>

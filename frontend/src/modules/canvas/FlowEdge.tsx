@@ -13,9 +13,12 @@ export const FlowEdge = memo(function FlowEdge({
   sourcePosition,
   targetPosition,
   source,
+  target,
   selected,
+  data,
 }: EdgeProps) {
   const status = useStore((s) => s.telemetry[source]?.status ?? 'idle');
+  const endSelected = useStore((s) => s.selectedNodeId === source || s.selectedNodeId === target);
   const [path] = getBezierPath({
     sourceX,
     sourceY,
@@ -29,6 +32,23 @@ export const FlowEdge = memo(function FlowEdge({
   const flowing = status === 'running';
   const done = status === 'done';
 
+  // Wireless connection: two short stubs until either end is selected (Designer).
+  if (data?.wireless && !selected && !endSelected) {
+    const stub = (x: number, y: number, dx: number) => (
+      <g>
+        <line x1={x} y1={y} x2={x + dx} y2={y} stroke="var(--v-edge)" strokeWidth={2} />
+        <circle cx={x + dx} cy={y} r={3} fill="var(--v-edge)" />
+      </g>
+    );
+    return (
+      <>
+        <BaseEdge id={id} path={path} style={{ stroke: 'transparent', strokeWidth: 8 }} />
+        {stub(sourceX, sourceY, 14)}
+        {stub(targetX, targetY, -14)}
+      </>
+    );
+  }
+
   return (
     <>
       <BaseEdge
@@ -38,6 +58,7 @@ export const FlowEdge = memo(function FlowEdge({
           stroke: selected ? 'var(--v-brand-hi)' : done ? 'color-mix(in srgb, var(--v-ok) 55%, var(--v-edge))' : 'var(--v-edge)',
           strokeWidth: selected ? 2.6 : 2,
           transition: 'stroke 200ms',
+          ...(data?.wireless ? { strokeDasharray: '4 4' } : {}),
         }}
       />
       {flowing && (

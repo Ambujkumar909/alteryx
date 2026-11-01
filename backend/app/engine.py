@@ -46,6 +46,77 @@ def text_input_sql(text: str) -> str:
     return f"SELECT * FROM (VALUES {values}) AS t({names})"
 
 
+def alteryx_field(raw: str) -> tuple[str, int, int]:
+    """Engine column type (Arrow or DuckDB spelling) -> (Alteryx type, Size, Scale)."""
+    r = (raw or "").lower()
+    if r in ("bool", "boolean"):
+        return ("Bool", 1, -1)
+    if r in ("int8", "uint8", "tinyint", "utinyint"):
+        return ("Byte", 1, -1)
+    if r in ("int16", "smallint"):
+        return ("Int16", 2, -1)
+    if r in ("int32", "uint16", "integer", "usmallint"):
+        return ("Int32", 4, -1)
+    if r.startswith(("int", "uint", "bigint", "hugeint", "ubigint")):
+        return ("Int64", 8, -1)
+    if r in ("float", "halffloat", "real"):
+        return ("Float", 4, -1)
+    if r == "double":
+        return ("Double", 8, -1)
+    m = re.match(r"decimal\d*\((\d+), ?(\d+)\)", r)
+    if m:
+        return ("FixedDecimal", int(m.group(1)) + 2, int(m.group(2)))
+    if r.startswith("date"):
+        return ("Date", 10, -1)
+    if r.startswith("timestamp"):
+        return ("DateTime", 19, -1)
+    if r.startswith("time"):
+        return ("Time", 8, -1)
+    if "binary" in r:
+        return ("Blob", 2147483647, -1)
+    return ("V_WString", 1073741823, -1)
+
+
+_NUMERIC_T = {"Byte", "Int16", "Int32", "Int64", "FixedDecimal", "Float", "Double"}
+_STRING_T = {"String", "V_String", "WString", "V_WString"}
+_DATE_T = {"Date", "DateTime", "Time"}
+
+
+def field_meta_sql(fields: list[dict]) -> str:
+    """One row per field: Field Info's columns plus Dynamic Select's test flags."""
+    cols = ('"Name", "Type", "Size", "Scale", "Source", "Description", "IsNumeric", "IsString", "IsFloat", '
+            '"IsInteger", "IsStringOrDate", "IsDateOrTime", "IsBinary", "IsSpatialObj", "FieldNumber"')
+    if not fields:
+        return (f"SELECT * FROM (SELECT ''::VARCHAR, ''::VARCHAR, 0::INTEGER, 0::SMALLINT, ''::VARCHAR, ''::VARCHAR, "
+                f"FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, 0) t({cols}) WHERE FALSE")
+    rows = []
+    for k, f in enumerate(fields, 1):
+        t, size, scale = alteryx_field(f.get("raw") or "")
+        lit = lambda v: "'" + str(v).replace("'", "''") + "'"  # noqa: E731
+        flags = [t in _NUMERIC_T, t in _STRING_T, t in ("Float", "Double"), t in ("Byte", "Int16", "Int32", "Int64"),
+                 t in _STRING_T | _DATE_T, t in _DATE_T, t == "Blob", t == "SpatialObj"]
+        rows.append(f"({lit(f['name'])}, {lit(t)}, {size}::INTEGER, {scale}::SMALLINT, '', '', "
+                    + ", ".join("TRUE" if x else "FALSE" for x in flags) + f", {k})")
+    return f"SELECT * FROM (VALUES {', '.join(rows)}) t({cols})"
+
+
+def selected_fields(cfg: dict, names: list[str]) -> list[str]:
+    """Fields a Dynamic tool acts on: the ticked ones, plus every field Designer
+    never saw when *Unknown (Dynamic or Unknown Fields) is ticked."""
+    known = set(cfg.get("known") or [])
+    picked = set(cfg.get("fields") or [])
+    return [n for n in names if n in picked or (cfg.get("unknown") and n not in known)]
+
+
+def null_first_row_names(n_fields: int, count: int) -> list[str]:
+    """Names Designer gives fields whose first-row value is Null (help example: 7
+    fields -> Field_8, Field_9, Field_9_2, Field_9_3)."""
+    out = []
+    for k in range(1, count + 1):
+        out.append(f"Field_{n_fields + k}" if k <= 2 else f"Field_{n_fields + 2}_{k - 1}")
+    return out
+
+
 def q(name: str) -> str:
     return '"' + str(name).replace('"', '""') + '"'
 
@@ -689,6 +760,82 @@ class Compiler:
             excl = f" EXCLUDE ({rkeys})" if rkeys else ""
             return (f"SELECT l.*, r.*{excl} FROM ({left}) l JOIN ({right}) r ON {on}"
                     + (f" ORDER BY {lord}" if lord else ""))
+
+        if tool in ("velocity.fieldinfo", "velocity.dynamicselect", "velocity.dynamicrename"):
+            if self.probe is None:
+                raise CompileError(f"{tool.split('.')[-1]} needs the engine (it reads the incoming field list)")
+            inp = self.one_input(node_id)
+            fields = self.probe(inp)
+            names = [f["name"] for f in fields]
+
+            if tool == "velocity.fieldinfo":
+                return f'SELECT "Name", "Type", "Size", "Scale", "Source", "Description" FROM ({field_meta_sql(fields)}) m'
+
+            if tool == "velocity.dynamicselect":
+                if (cfg.get("mode") or "types") == "formula":
+                    expr = vel_to_sql(cfg.get("expression") or "FALSE")
+                    keep = self.probe.fetchrow(
+                        f'SELECT list("Name" ORDER BY "FieldNumber") FROM ({field_meta_sql(fields)}) m '
+                        f"WHERE TRY_CAST(({expr}) AS BOOLEAN)")[0] or []
+                else:
+                    want = {t.strip().lower() for t in (cfg.get("types") or [])}
+                    keep = [f["name"] for f in fields if alteryx_field(f.get("raw") or "")[0].lower() in want]
+                if not keep:  # Designer passes no fields; SQL needs one column, so pass none of the rows
+                    return 'SELECT NULL AS "(no fields selected)" WHERE FALSE'
+                return "SELECT " + ", ".join(q(n) for n in keep) + f" FROM ({inp}) _ds"
+
+            # ---- Dynamic Rename
+            mode = cfg.get("mode") or "formula"
+            sel = selected_fields(cfg, names)
+            new = {n: n for n in names}
+            body = inp
+            if mode == "formula":
+                if sel:
+                    vals = ", ".join("('" + n.replace("'", "''") + f"', {k})" for k, n in enumerate(sel))
+                    expr = vel_to_sql(cfg.get("expression") or "[_CurrentField_]")
+                    got = self.probe.fetchrow(
+                        f'SELECT list(CAST(({expr}) AS VARCHAR) ORDER BY _k) FROM (VALUES {vals}) '
+                        f't("_CurrentField_", _k)')[0] or []
+                    new.update({o: (g if g not in (None, "") else o) for o, g in zip(sel, got)})
+            elif mode in ("add", "remove"):
+                text = str(cfg.get("text") or "")
+                suffix = (cfg.get("affix") or "prefix") == "suffix"
+                for n in sel:
+                    if mode == "add":
+                        new[n] = n + text if suffix else text + n
+                    elif text and (n.endswith(text) if suffix else n.startswith(text)):
+                        new[n] = n[: len(n) - len(text)] if suffix else n[len(text):]
+            elif mode == "firstrow":
+                first = self.probe.fetchrow(
+                    "SELECT " + (", ".join(f"CAST({q(n)} AS VARCHAR)" for n in names) or "1")
+                    + f" FROM ({inp}) _fr LIMIT 1") or [None] * len(names)
+                values = dict(zip(names, first))
+                nulls = iter(null_first_row_names(len(names), sum(1 for n in sel if values.get(n) is None)))
+                for n in sel:
+                    new[n] = values[n] if values.get(n) is not None else next(nulls)
+                body = (f"SELECT * EXCLUDE (_dr_rn) FROM (SELECT *, row_number() OVER () AS _dr_rn "
+                        f"FROM ({inp}) _a) _b WHERE _dr_rn > 1")
+            elif mode in ("rightmeta", "rightrows"):
+                rins = self.inputs(node_id, "right")
+                if not rins:
+                    raise CompileError("Dynamic Rename: connect the R input")
+                right = self.sql_for(*rins[0])
+                if mode == "rightmeta":
+                    repl = [m["name"] for m in self.probe(right)]
+                    new.update(dict(zip(sel, repl)))
+                else:
+                    newc = cfg.get("newCol") or ""
+                    if (cfg.get("inputMode") or "positional") == "mapped":
+                        olds, news = self.probe.fetchrow(
+                            f"SELECT list(CAST({q(cfg.get('oldCol') or '')} AS VARCHAR)), "
+                            f"list(CAST({q(newc)} AS VARCHAR)) FROM ({right}) _r")
+                        mp = dict(zip(olds or [], news or []))
+                        new.update({n: mp[n] for n in sel if mp.get(n)})
+                    else:
+                        repl = self.probe.fetchrow(f"SELECT list(CAST({q(newc)} AS VARCHAR)) FROM ({right}) _r")[0] or []
+                        new.update({o: r for o, r in zip(sel, repl) if r})
+            return "SELECT " + ", ".join(f"{q(n)} AS {q(new[n])}" for n in names) + f" FROM ({body}) _dn" \
+                if names else body
 
         if tool == "velocity.appendfields":
             t = self.sql_for(*self.inputs(node_id, "target")[0])

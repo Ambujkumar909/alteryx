@@ -370,6 +370,10 @@
         <FormulaField expression="FinanceCAGR(100, 200, 5)" field="c357" size="1000" type="V_WString" />
         <FormulaField expression="FinanceEffectiveRate(0.0525, 4)" field="c358" size="1000" type="V_WString" />
         <FormulaField expression="FinanceNominalRate(0.053543, 4)" field="c359" size="1000" type="V_WString" />
+        <FormulaField expression="FinanceRate(10, -100, 800, 0, 0)" field="c360" size="1000" type="V_WString" />
+        <FormulaField expression="FinanceRate(60, -500, 25000, 0, 0)" field="c361" size="1000" type="V_WString" />
+        <FormulaField expression="FinanceRate(12, -1000, 10000, 0, 1)" field="c362" size="1000" type="V_WString" />
+        <FormulaField expression="FinanceRate(5, 0, -1000, 1500, 0)" field="c363" size="1000" type="V_WString" />
       </FormulaFields></Configuration></Properties>
       <EngineSettings EngineDll="AlteryxBasePluginsEngine.dll" EngineDllEntryPoint="AlteryxFormula" />
     </Node>

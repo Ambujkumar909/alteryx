@@ -107,6 +107,23 @@ export function ConfigPanel() {
               <Icon name={node.config.cacheRun ? 'DatabaseZap' : 'Database'} size={15} />
             </button>
           )}
+          {workflow.edges.some((e) => e.source === node.id) && (
+            <button
+              className="v-btn icon ghost"
+              title="Make outgoing connections wireless / wired"
+              onClick={() => {
+                const on = !workflow.edges.some((e) => e.source === node.id && e.wireless);
+                useStore.setState((s) => ({
+                  workflow: {
+                    ...s.workflow,
+                    edges: s.workflow.edges.map((e) => (e.source === node.id ? { ...e, wireless: on } : e)),
+                  },
+                }));
+              }}
+            >
+              <Icon name="Wifi" size={15} />
+            </button>
+          )}
           {tool.outputs[0] && (
             <button className="v-btn icon ghost" title="Preview output" onClick={() => setPreview(node.id, tool.outputs[0]!.name)}>
               <Icon name="Eye" size={15} />

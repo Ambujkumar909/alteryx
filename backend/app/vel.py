@@ -520,6 +520,7 @@ def _ci_test(fn: str, s: str, t: str, flag: str | None) -> str:
 
 # Alteryx formats that carry no date part parse to a Time, the rest to a DateTime.
 _DATE_SPECS = _re.compile(r"%[YybBhmdejaAD]")
+_TIME_SPECS = _re.compile(r"%(?:[HIklMSTXpP]|1[0-8]|[1-9])")
 
 
 def _ayx_call(name: str, a: list) -> str | None:
@@ -648,9 +649,15 @@ def _ayx_call(name: str, a: list) -> str | None:
         return f"ayx_dtformat({s0}, {_v(a[1])}, {_v(_opt(a, 2))}, {_v(_opt(a, 3))})"
     if name == "DATETIMEPARSE":
         call = f"ayx_dtparse_text({s0}, {_v(a[1])}, {_v(_opt(a, 2))}, {_v(_opt(a, 3))})"
+        # Designer returns a Date when the format has no time part, a Time when it
+        # has no date part, else a DateTime (confirmed against a Designer run).
         fmt = _unwrap(a[1])
-        if fmt.startswith("'") and not _DATE_SPECS.search(fmt):
-            return f"TRY_CAST({call} AS TIME)"
+        if fmt.startswith("'"):
+            has_date, has_time = _DATE_SPECS.search(fmt), _TIME_SPECS.search(fmt)
+            if has_date and not has_time:
+                return f"TRY_CAST({call} AS DATE)"
+            if has_time and not has_date:
+                return f"TRY_CAST({call} AS TIME)"
         return f"TRY_CAST({call} AS TIMESTAMP)"
     if name in ("TODATE", "TODATETIME"):
         # a number is a day count from 1899-12-30 (the fraction is the time of day)
@@ -664,8 +671,9 @@ def _ayx_call(name: str, a: list) -> str | None:
         q = f"({_d(a[0])} * (1.0 / ({_d(a[1])})))"
         return f"round(floor({q} + 0.5) * ({_d(a[1])}), 10)"
     if name in ("CEIL", "CEILING", "FLOOR") and n == 2:
+        # plain float division, like Designer: FLOOR(0.3, 0.1) = 0.2 because 0.3/0.1 = 2.999...
         fn = "floor" if name == "FLOOR" else "ceil"
-        return f"round({fn}(round({_d(a[0])} / ({_d(a[1])}), 9)) * ({_d(a[1])}), 10)"
+        return f"round({fn}({_d(a[0])} / ({_d(a[1])})) * ({_d(a[1])}), 10)"
     if name == "MOD" and n == 2:
         # integer operation: both sides truncated; a divisor that truncates to 0 gives Null
         return f"(CASE WHEN {_i(a[1])} = 0 THEN NULL ELSE {_i(a[0])} % {_i(a[1])} END)"

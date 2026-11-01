@@ -87,7 +87,9 @@ export function CanvasView() {
     setRfNodes((nodes) => nodes.map((n) => ({ ...n, selected: n.id === selectedNodeId })));
   }, [selectedNodeId, setRfNodes]);
 
-  const edgeSig = workflow.edges.map((e) => `${e.id}:${e.source}.${e.sourceAnchor}>${e.target}.${e.targetAnchor}`).join('|');
+  const edgeSig = workflow.edges
+    .map((e) => `${e.id}:${e.source}.${e.sourceAnchor}>${e.target}.${e.targetAnchor}${e.wireless ? 'w' : ''}`)
+    .join('|');
   useEffect(() => {
     setRfEdges(
       workflow.edges.map((e) => ({
@@ -97,6 +99,7 @@ export function CanvasView() {
         sourceHandle: e.sourceAnchor,
         targetHandle: e.targetAnchor,
         type: 'flow',
+        data: { wireless: Boolean(e.wireless) },
       })),
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps

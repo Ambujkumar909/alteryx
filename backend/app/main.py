@@ -285,7 +285,7 @@ def _make_probe(c: duckdb.DuckDBPyConnection):
                 memo[key] = hit
                 return [dict(m) for m in hit]
         arr = c.execute(f"SELECT * FROM ({sql}) _pb LIMIT 0").arrow()
-        meta = [{"name": f.name, "type": _simple_type(str(f.type))} for f in arr.schema]
+        meta = [{"name": f.name, "type": _simple_type(str(f.type)), "raw": str(f.type)} for f in arr.schema]
         if stats and meta:
             counts = c.execute(f"SELECT count(COLUMNS(*)) FROM ({sql}) _pb").fetchone()
             for m, v in zip(meta, counts):

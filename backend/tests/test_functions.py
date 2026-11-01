@@ -223,14 +223,15 @@ CASES = [
     ("datetime", 'DateTimeMinutes("2017-03-24 11:43:23")', 43),
     ("datetime", 'DateTimeMonth("2017-03-24 11:43:23")', 3),
     ("datetime", 'DateTimeMonth("11:43:23")', NULL),
-    ("datetime", 'DateTimeParse("2016/28-03","%Y/%d-%m")', "2016-03-28 00:00:00"),
-    ("datetime", "DateTimeParse('mardi 14 juillet 2020', '%A %d %B %Y', 'Français')", "2020-07-14 00:00:00"),
+    # Designer returns a Date (no time part) when the format has no time specifiers.
+    ("datetime", 'DateTimeParse("2016/28-03","%Y/%d-%m")', "2016-03-28"),
+    ("datetime", "DateTimeParse('mardi 14 juillet 2020', '%A %d %B %Y', 'Français')", "2020-07-14"),
     ("datetime", "DateTimeParse('Oct 4, 22 11:59:57.99', '%b %d, %y %H:%M:%S.%3')", "2022-10-04 11:59:57.990"),
     ("datetime", "DateTimeParse('Oct 4, 22 11:59:57.99', '%b %d, %y %H:%M:%S,%3')", NULL),
-    ("datetime", 'DateTimeParse("01.04.2025","%d.%m.%Y")', "2025-04-01 00:00:00"),
-    ("datetime", 'DateTimeParse("3/4/2025","%d/%m/%Y")', "2025-04-03 00:00:00"),
-    ("datetime", 'DateTimeParse("3-4-2025","%d/%m/%Y")', "2025-04-03 00:00:00"),
-    ("datetime", 'DateTimeParse("SEPT. 5 2024","%b %d %Y")', "2024-09-05 00:00:00"),
+    ("datetime", 'DateTimeParse("01.04.2025","%d.%m.%Y")', "2025-04-01"),
+    ("datetime", 'DateTimeParse("3/4/2025","%d/%m/%Y")', "2025-04-03"),
+    ("datetime", 'DateTimeParse("3-4-2025","%d/%m/%Y")', "2025-04-03"),
+    ("datetime", 'DateTimeParse("SEPT. 5 2024","%b %d %Y")', "2024-09-05"),
     ("datetime", 'DateTimeQuarter("2023-01-03")', 1),
     ("datetime", 'DateTimeQuarter("2023-05-03", 1)', 2),
     ("datetime", 'DateTimeQuarter("2023-05-03", 7)', 4),
@@ -291,7 +292,7 @@ CASES = [
     ("math", "Round(720020.4999999999, 1)", 720020),
     ("math", "Round(-26302.5, 1)", -26302),
     ("math", "CEIL(1.1, 0.1)", 1.1),
-    ("math", "FLOOR(0.3, 0.1)", 0.3),
+    ("math", "FLOOR(0.3, 0.1)", 0.2),  # Designer: plain float division, 0.3/0.1 = 2.999...
     ("math", "SIN(90)", 0.893996663600558), ("math", "SQRT(100)", 10), ("math", "TAN(1)", 1.5574077246549),
     ("math", "TANH(90)", 1),
     # math--bitwise-functions.html
@@ -303,7 +304,7 @@ CASES = [
     ("bitwise", "BinaryOr(12,6)", 14),
     ("bitwise", "BinaryXOr(6,6)", 0), ("bitwise", "BinaryXOr(6,2)", 4), ("bitwise", "BinaryXOr(6,12)", 10),
     ("bitwise", "ShiftLeft(pow(2,62),1)", -(2 ** 63)), ("bitwise", "ShiftRight(1,1)", 0),
-    ("bitwise", "ShiftRight(-1,1)", 2 ** 63 - 1),
+    ("bitwise", "ShiftRight(-1,1)", -1),  # Designer run: arithmetic shift (help page says Int64 max)
     # min-max-functions.html
     ("minmax", "BETWEEN(2, 2, 4)", True), ("minmax", "BETWEEN(4.56, 4.4, 4.5)", False),
     ("minmax", 'BETWEEN("2022-10-31", "2021-01-01", "2021-12-31")', False),
@@ -341,8 +342,9 @@ CASES = [
     ("specialized", 'GetEnvironmentVariable("PATH")', NULL),  # server secrets stay hidden
     # file-functions.html
     ("file", 'FileAddPaths("C:\\Temp", "Data\\file.csv")', "C:\\Temp\\Data\\file.csv"),
-    ("file", 'FileGetDir("C:\\Temp\\Data\\file.csv")', "C:\\Temp\\Data"),
-    ("file", 'FileGetDir("C:\\Temp\\Data")', "C:\\Temp"),
+    # Designer keeps the trailing separator (the help page drops it).
+    ("file", 'FileGetDir("C:\\Temp\\Data\\file.csv")', "C:\\Temp\\Data\\"),
+    ("file", 'FileGetDir("C:\\Temp\\Data")', "C:\\Temp\\"),
     ("file", 'FileGetExt("C:\\Temp\\Data\\file.csv")', ".csv"),
     ("file", 'FileGetExt("C:\\Temp\\Data")', ""),
     ("file", 'FileGetFileName("C:\\Temp\\Data\\file.csv")', "file"),
@@ -367,6 +369,13 @@ CASES = [
     ("finance", "FinanceCAGR(100, 200, 5)", 0.148698355),
     ("finance", "FinanceEffectiveRate(0.0525, 4)", 0.053542667),
     ("finance", "FinanceNominalRate(0.053543, 4)", 0.05250032),
+    # --- appended after the first Designer run (append only: the truth CSV is positional) ---
+    # Designer printed 0.007702 for FinanceRate(4*12, -200, 8000, 0, 0), not the exact
+    # 0.0077015 — these pin its rule. Expected values here are the exact roots.
+    ("finance", "FinanceRate(10, -100, 800, 0, 0)", 0.04277),
+    ("finance", "FinanceRate(60, -500, 25000, 0, 0)", 0.00618),
+    ("finance", "FinanceRate(12, -1000, 10000, 0, 1)", 0.03503),
+    ("finance", "FinanceRate(5, 0, -1000, 1500, 0)", 0.08447),
 ]
 
 
@@ -449,6 +458,13 @@ def make_truth_workflow() -> None:
     print(f"wrote {TRUTH_WF}\nOpen it in Alteryx Designer and press Run (Ctrl+R) once.")
 
 
+# Velocity differs from Designer ON PURPOSE here (a shared server, not a desktop):
+DELIBERATE = {
+    'GetEnvironmentVariable("PATH")': "server environment variables hold secrets; only "
+                                      "names listed in VELOCITY_FORMULA_ENV are visible",
+}
+
+
 def same_as_alteryx(got, text: str) -> bool:
     """Alteryx wrote every case into a V_WString field; compare in that text form."""
     if got is None:
@@ -468,15 +484,18 @@ def check_truth() -> int:
               "then run the workflow once in Alteryx Designer)")
         return 0
     row = next(csv.DictReader(open(TRUTH_CSV, encoding="utf-8-sig")))
-    bad = []
+    bad, compared = [], 0
     for k, (page, expr, _) in enumerate(CASES):
-        if f"c{k}" not in row:
+        if f"c{k}" not in row or expr in DELIBERATE:
             continue
+        compared += 1
         got = CON.execute(f"SELECT {vel_to_sql(expr)}").fetchone()[0]
         if not same_as_alteryx(got, row[f"c{k}"]):
             bad.append((page, expr, row[f"c{k}"], got))
+    missing = sum(1 for k in range(len(CASES)) if f"c{k}" not in row)
     print(f"\nVelocity vs REAL Alteryx output ({os.path.relpath(TRUTH_CSV)}): "
-          f"{len(CASES) - len(bad)}/{len(CASES)} agree")
+          f"{compared - len(bad)}/{compared} agree, {len(DELIBERATE)} deliberate difference(s)"
+          + (f", {missing} case(s) not yet run in Designer" if missing else ""))
     for page, expr, want, got in bad:
         print(f"  {page}: {expr}\n     alteryx {want!r}\n     velocity {norm(got)!r}")
     return len(bad)

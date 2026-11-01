@@ -672,4 +672,15 @@ for _f in sorted(os.listdir(SAMPLES)):
                             and e['target'] in {n['id'] for n in r['nodes']}
                             for e in r['edges'])), True)
 
+# --- Designer's own sample: a wireless connection and a Text Input survive import ---
+_ayx = os.environ.get('ALTERYX_HOME', os.path.expandvars(r'%LOCALAPPDATA%\Alteryx'))
+_filt = os.path.join(_ayx, 'Samples', 'en', '02 Learn_one_tool_at_a_time', '02 Preparation', 'Filter.yxmd')
+if os.path.exists(_filt):
+    _rw = yxmd.convert(open(_filt, 'rb').read())
+    _wire = sum(1 for c in _ETree.parse(_filt).getroot().iter('Connection') if c.get('Wireless') == 'True')
+    S.run('Designer sample', 'Filter.yxmd: wireless connections stay wireless',
+          lambda: sum(1 for e in _rw['edges'] if e.get('wireless')), _wire)
+    S.run('Designer sample', 'Filter.yxmd: Text Input imports as Text Input',
+          lambda: any(n['toolId'] == 'velocity.textinput' and n['config'].get('csv') for n in _rw['nodes']), True)
+
 sys.exit(1 if S.summary() else 0)

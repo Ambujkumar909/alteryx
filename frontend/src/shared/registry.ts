@@ -387,6 +387,56 @@ export const TOOLS: ToolMeta[] = [
   // supplied). It must still RENDER — with ports — or its edges vanish and the
   // graph looks broken; the engine passes records straight through it.
   t({ toolId: 'velocity.placeholder', name: 'Placeholder', category: 'developer', icon: 'PackageX', blurb: 'Untranslated tool kept as a pass-through so the workflow stays whole. Supply the missing .yxmc (or replace it) to restore the original.', inputs: [IN('input', 'In', 'optional')], outputs: [OUT()], capabilities: [], runnable: true, config: [] }),
+  t({ toolId: 'velocity.fieldinfo', name: 'Field Info', category: 'developer', icon: 'Info', blurb: 'One row per incoming field: Name, Type, Size, Scale, Source, Description (Alteryx types).', inputs: [IN()], outputs: [OUT()], capabilities: [], config: [] }),
+  t({
+    toolId: 'velocity.dynamicselect',
+    name: 'Dynamic Select',
+    category: 'developer',
+    icon: 'ListFilter',
+    blurb: 'Keep fields by Alteryx field type, or by a formula over each field (Name, Type, Size, IsNumeric, FieldNumber…).',
+    inputs: [IN()],
+    outputs: [OUT()],
+    capabilities: [],
+    config: [
+      f('mode', 'Select by', 'select', { default: 'types', options: [{ value: 'types', label: 'Field types' }, { value: 'formula', label: 'Formula' }] }),
+      f('types', 'Field types', 'multiselect', {
+        visibleWhen: (c) => (c.mode ?? 'types') === 'types',
+        options: ['Bool', 'Byte', 'Int16', 'Int32', 'Int64', 'FixedDecimal', 'Float', 'Double', 'String', 'WString', 'V_String', 'V_WString', 'Date', 'Time', 'DateTime', 'Blob', 'SpatialObj'].map((v) => ({ value: v, label: v })),
+      }),
+      f('expression', 'Keep the field when', 'expression', { visibleWhen: (c) => c.mode === 'formula', placeholder: '[IsNumeric] AND [FieldNumber] > 2' }),
+    ],
+  }),
+  t({
+    toolId: 'velocity.dynamicrename',
+    name: 'Dynamic Rename',
+    category: 'developer',
+    icon: 'TextCursorInput',
+    blurb: 'Rename fields by formula, prefix/suffix, the first row of data, or names from the R input.',
+    inputs: [IN('input', 'L'), IN('right', 'R', 'optional')],
+    outputs: [OUT()],
+    capabilities: [],
+    config: [
+      f('mode', 'Rename mode', 'select', {
+        default: 'formula',
+        options: [
+          { value: 'formula', label: 'Formula' },
+          { value: 'add', label: 'Add prefix / suffix' },
+          { value: 'remove', label: 'Remove prefix / suffix' },
+          { value: 'firstrow', label: 'Take field names from first row of data' },
+          { value: 'rightmeta', label: 'Take field names from right input metadata' },
+          { value: 'rightrows', label: 'Take field names from right input rows' },
+        ],
+      }),
+      f('fields', 'Fields to rename', 'columns'),
+      f('unknown', 'Also rename dynamic or unknown fields', 'bool', { default: true }),
+      f('expression', 'New name', 'expression', { visibleWhen: (c) => (c.mode ?? 'formula') === 'formula', placeholder: 'Replace([_CurrentField_], "_", " ")' }),
+      f('affix', 'Prefix or suffix', 'select', { visibleWhen: (c) => c.mode === 'add' || c.mode === 'remove', default: 'prefix', options: [{ value: 'prefix', label: 'Prefix' }, { value: 'suffix', label: 'Suffix' }] }),
+      f('text', 'Text', 'text', { visibleWhen: (c) => c.mode === 'add' || c.mode === 'remove' }),
+      f('inputMode', 'Match by', 'select', { visibleWhen: (c) => c.mode === 'rightrows', default: 'positional', options: [{ value: 'positional', label: 'Position' }, { value: 'mapped', label: 'Old name → new name columns' }] }),
+      f('oldCol', 'Old field name from column (R)', 'text', { visibleWhen: (c) => c.mode === 'rightrows' && c.inputMode === 'mapped' }),
+      f('newCol', 'New field name from column (R)', 'text', { visibleWhen: (c) => c.mode === 'rightrows' }),
+    ],
+  }),
   t({
     toolId: 'velocity.binning',
     name: 'Multi-Field Binning',

@@ -98,12 +98,14 @@ def title_case(s):
 
 
 def alt_round(x, mult):
-    """Alteryx Round(x, mult): nearest MULTIPLE of mult, half away from zero."""
+    """Alteryx Round(x, mult): nearest MULTIPLE of mult, halves round UP.
+
+    Confirmed by a Designer (AMP) run, backend/tests/alteryx_truth: Round(-26302.5, 1)
+    = -26302 and Round(-1.5, 1) = -1 (this used to say "half away from zero", which
+    gave -26303 for dealer 104934's Base Sale)."""
     if x is None:
         return None
-    q = float(x) / mult
-    f = math.floor(abs(q) + 0.5)
-    return math.copysign(f, q) * mult
+    return math.floor(float(x) * (1.0 / mult) + 0.5) * mult
 
 
 def tostring(x, dec, sep):

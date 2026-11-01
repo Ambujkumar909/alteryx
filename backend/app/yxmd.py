@@ -21,6 +21,9 @@ TOOL_MAP: dict[str, str] = {
     "DbFileInput": "velocity.input",
     "DbFileOutput": "velocity.output",
     "TextInput": "velocity.textinput",
+    "FieldInfo": "velocity.fieldinfo",
+    "DynamicSelect": "velocity.dynamicselect",
+    "DynamicRename": "velocity.dynamicrename",
     "AlteryxSelect": "velocity.select",
     "Filter": "velocity.filter",
     "Formula": "velocity.formula",
@@ -74,6 +77,8 @@ IN_ANCHOR = {
     # Alteryx Find Replace: F(ind) = the records being enriched, R = the lookup.
     "velocity.findreplace": {"Targets": "input", "Source": "lookup",
                              "F": "input", "R": "lookup"},
+    # Dynamic Rename: L = the data, R = names / metadata
+    "velocity.dynamicrename": {"Targets": "input", "Source": "right", "Left": "input", "Right": "right"},
 }
 
 # Fallback anchor for a tool that has NO plain "output"/"input" port. Alteryx
@@ -437,6 +442,32 @@ def _strip_path_literal(expr: str) -> tuple[str, list[str]]:
         return '"' + keep.replace('"', '""') + '"'
 
     return _PATH_LIT.sub(_sub, expr), removed
+
+
+def _cfg_dynamicrename(c: ET.Element) -> dict:
+    """Designer's RenameMode + field list (ticked fields, *Unknown) -> Velocity config."""
+    mode = {"formula": "formula", "add": "add", "remove": "remove", "firstrow": "firstrow",
+            "rightinputmetadata": "rightmeta", "rightinputrows": "rightrows"}.get(
+        _txt(c.find("RenameMode")).lower(), "formula")
+    fields = c.findall("Fields/Field")
+    on = [f.get("name", "") for f in fields if (f.get("selected") or "True").lower() != "false"]
+    cfg: dict[str, Any] = {
+        "mode": mode,
+        "fields": [n for n in on if n != "*Unknown"],
+        "known": [f.get("name", "") for f in fields if f.get("name") != "*Unknown"],
+        "unknown": "*Unknown" in on,
+        "expression": _txt(c.find("Expression")),
+    }
+    aff = c.find("AddPrefixSuffix") if mode == "add" else c.find("RemovePrefixSuffix")
+    if aff is not None:
+        cfg["affix"] = _txt(aff.find("Type")).lower() or "prefix"
+        cfg["text"] = "".join(aff.find("Text").itertext()) if aff.find("Text") is not None else ""
+    rows = c.find("NamesFromRows")
+    if rows is not None:
+        cfg["inputMode"] = _txt(rows.find("InputMode")).lower() or "positional"
+        cfg["oldCol"] = _txt(rows.find("OldName"))
+        cfg["newCol"] = _txt(rows.find("NewName"))
+    return cfg
 
 
 def _cfg_formula(c: ET.Element) -> dict:
@@ -1071,7 +1102,8 @@ def convert(xml_bytes: bytes | str, macros: "dict[str, bytes] | None" = None) ->
         # edge list by index and warns about duplicates, and parallel connections
         # between the same pair collide.
         edges.append({"id": f"e{len(edges)}_{s}_{sa}_{t}_{ta}",
-                      "source": s, "target": t, "sourceAnchor": sa, "targetAnchor": ta})
+                      "source": s, "target": t, "sourceAnchor": sa, "targetAnchor": ta,
+                      **({"wireless": True} if (conn.get("Wireless") or "").lower() == "true" else {})})
 
     # A DISABLED tool container switches off every tool inside it. Alteryx simply
     # does not run those, so importing them as live would make Velocity execute
@@ -1340,6 +1372,11 @@ def _build_config(tool: str, short: str, plugin: str, c: ET.Element, nid: str,
         elif tool == "velocity.filter":
             cfg, iss = _cfg_filter(c)
             issues += [f"Tool {nid}: {m}" for m in iss]
+        elif tool == "velocity.dynamicselect":
+            mode = _txt(c.find("Mode")).lower()
+            cfg = {"mode": "formula", "expression": _txt(c.find("Expression"))} if mode == "formula" else                   {"mode": "types", "types": [t for t in _txt(c.find("FieldTypes")).split(",") if t]}
+        elif tool == "velocity.dynamicrename":
+            cfg = _cfg_dynamicrename(c)
         elif tool == "velocity.formula":
             cfg = _cfg_formula(c)
         elif tool == "velocity.findreplace":

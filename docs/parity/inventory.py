@@ -178,7 +178,7 @@ APP_FEATURES = [
     ("Canvas", "Comment / Explorer box", "tools/documentation/comment-tool", "partial", "Comment renders; Explorer Box tile only"),
     ("Canvas", "Tool annotations", "workflows/workflow-configuration", "done", "ToolNode annotation"),
     ("Canvas", "Disable a tool", "workflows/build-workflows", "done", "config.disabled"),
-    ("Canvas", "Wireless connections", "workflows/workflow-configuration", "missing", ""),
+    ("Canvas", "Wireless connections", "workflows/workflow-configuration", "done", "edge.wireless; imported from .yxmd"),
     ("Canvas", "Align / distribute selected tools", "get-started/shortcuts-in-alteryx-designer", "done", "Edit menu"),
     ("Canvas", "Connection record counts while running", "workflows/workflow-configuration", "done", "telemetry rowCount"),
     ("Run", "Run workflow (Ctrl+R) / stop", "get-started/designer-user-interface/main-menus", "done", "store.run"),

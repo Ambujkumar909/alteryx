@@ -146,6 +146,7 @@ export interface WorkflowEdge {
   sourceAnchor: string;
   target: string;
   targetAnchor: string;
+  wireless?: boolean; // Designer: drawn as stubs until either end is selected
 }
 
 /* Designer's Workflow Configuration (Runtime, Constants, Meta Info). */

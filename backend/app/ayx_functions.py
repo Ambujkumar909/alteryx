@@ -870,7 +870,8 @@ def shift_left(n, b):
 
 @_safe
 def shift_right(n, b):
-    return None if n is None or b is None else _signed64((int(n) & _MASK64) >> int(b))
+    # arithmetic shift: Designer gives ShiftRight(-1, 1) = -1 (its help page says Int64 max)
+    return None if n is None or b is None else _signed64(int(n)) >> int(b)
 
 
 @_safe
@@ -1013,7 +1014,7 @@ def file_get_dir(p):
         return None
     p = p.rstrip("\\/")
     k = max(p.rfind("\\"), p.rfind("/"))
-    return p[:k] if k >= 0 else ""
+    return p[:k + 1] if k >= 0 else ""  # Designer keeps the trailing separator: C:\Temp\Data\
 
 
 def _base(p):

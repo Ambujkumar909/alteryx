@@ -157,6 +157,7 @@ export const ToolNode = memo(function ToolNode({ id, selected }: NodeProps) {
           <Icon name={tool.icon} size={16} strokeWidth={2} />
         </span>
         <span className="v-node-title">{node.label ?? tool.name}</span>
+        {node.config.cacheRun ? <span className="v-node-cached" title="Cached (Cache and Run)"><Icon name="DatabaseZap" size={11} /></span> : null}
         <StatusGlyph status={status} progress={tel?.progress ?? 0} />
       </div>
 

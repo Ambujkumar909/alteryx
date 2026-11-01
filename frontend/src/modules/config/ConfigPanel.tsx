@@ -94,6 +94,19 @@ export function ConfigPanel() {
           >
             <Icon name={node.config.disabled ? 'PlayCircle' : 'PauseCircle'} size={15} />
           </button>
+          {tool.outputs.length > 0 && (
+            <button
+              className={`v-btn icon ghost${node.config.cacheRun ? ' on' : ''}`}
+              title={node.config.cacheRun ? 'Clear cache (run this tool fresh)' : 'Cache and Run Workflow — later runs reuse this output'}
+              onClick={() => {
+                const on = !node.config.cacheRun;
+                updateConfig(node.id, { cacheRun: on });
+                if (on) void useStore.getState().run();
+              }}
+            >
+              <Icon name={node.config.cacheRun ? 'DatabaseZap' : 'Database'} size={15} />
+            </button>
+          )}
           {tool.outputs[0] && (
             <button className="v-btn icon ghost" title="Preview output" onClick={() => setPreview(node.id, tool.outputs[0]!.name)}>
               <Icon name="Eye" size={15} />

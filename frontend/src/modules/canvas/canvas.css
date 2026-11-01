@@ -446,3 +446,9 @@
   cursor: pointer;
   display: inline-flex;
 }
+/* Cache and Run marker */
+.v-node-cached {
+  margin-left: auto;
+  color: var(--v-brand);
+  display: inline-flex;
+}

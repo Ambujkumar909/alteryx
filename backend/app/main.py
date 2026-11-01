@@ -1272,6 +1272,35 @@ async def import_yxmd(file: UploadFile = File(...),
     return wf
 
 
+_DATA_EXT = (".csv", ".tsv", ".txt", ".tab", ".psv", ".json", ".ndjson", ".jsonl", ".parquet", ".pq",
+             ".xlsx", ".xlsm", ".xlsb", ".xls", ".ods", ".yxdb", ".dat", ".asc", ".log")
+
+
+def _unwrap_archive(raw: Path) -> Path:
+    """Designer's zip / gzip support: read the data file inside the archive.
+    A .zip holding several data files uses the first (by name), as Designer
+    lists them; .gz is decompressed in place."""
+    import gzip
+    import zipfile
+    name = raw.name.lower()
+    if name.endswith(".zip") and zipfile.is_zipfile(raw):
+        with zipfile.ZipFile(raw) as z:
+            members = sorted(m for m in z.namelist()
+                             if m.lower().endswith(_DATA_EXT) and not m.endswith("/") and "__MACOSX" not in m)
+            if not members:
+                raise HTTPException(400, "The zip holds no readable data file.")
+            inner = raw.with_name(raw.stem + "__" + Path(members[0]).name)
+            with z.open(members[0]) as src, inner.open("wb") as dst:  # never extract by path: zip-slip safe
+                shutil.copyfileobj(src, dst)
+        return inner
+    if name.endswith(".gz"):
+        inner = raw.with_name(raw.name[:-3])
+        with gzip.open(raw, "rb") as src, inner.open("wb") as dst:
+            shutil.copyfileobj(src, dst)
+        return inner
+    return raw
+
+
 @app.post("/api/datasets", response_model=DatasetInfo)
 async def upload_dataset(request: Request, file: UploadFile = File(...)) -> DatasetInfo:
     dsid = uuid.uuid4().hex[:12]
@@ -1280,6 +1309,7 @@ async def upload_dataset(request: Request, file: UploadFile = File(...)) -> Data
     with raw.open("wb") as f:
         shutil.copyfileobj(file.file, f)
     parquet = PARQUET_DIR / f"{dsid}.parquet"
+    raw = _unwrap_archive(raw)
     # Route by CONTENT, not extension: many ERP "xls" files are really TSV/HTML.
     with raw.open("rb") as fh:
         magic = fh.read(8)
@@ -1998,6 +2028,28 @@ def _run_snapshot(c: duckdb.DuckDBPyConnection, sql: str, workflow: dict) -> "st
         return None
 
 
+_CACHE_RUN_TTL = 7 * 24 * 3600
+
+
+def _cache_run_path(c: duckdb.DuckDBPyConnection, wf: dict, nid: str, anchor: str) -> Path:
+    """Where a Cache and Run tool's output lives: keyed by the tool's full SQL
+    (all upstream configuration) and the version of every dataset it reads."""
+    sql = compile_workflow(wf, nid, anchor, lambda s: view_name(s.replace("upload:", "")),
+                           probe=_make_probe(c))
+    parts = [sql] + [f"{d}:{(PARQUET_DIR / f'{d}.parquet').stat().st_mtime_ns}"
+                     for d in sorted(_wf_ids(wf)) if (PARQUET_DIR / f"{d}.parquet").exists()]
+    folder = DATA_DIR / "tmp" / "cacherun"
+    folder.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    for old in folder.glob("*.parquet"):
+        try:
+            if now - old.stat().st_mtime > _CACHE_RUN_TTL:
+                old.unlink()
+        except OSError:
+            pass
+    return folder / f"{hashlib.sha1('|'.join(parts).encode()).hexdigest()}.parquet"
+
+
 class RunGraphRequest(BaseModel):
     workflow: dict
     target: str | None = None      # run only this node's ancestors (Run-to-node)
@@ -2084,6 +2136,35 @@ def run_graph(req: RunGraphRequest, request: Request):
             t_all = time.perf_counter()
             total_rows = 0
             nodes_run = 0
+
+            # Cache and Run Workflow: a tool marked cacheRun keeps its output on
+            # disk, keyed by its full upstream SQL + dataset versions. A later run
+            # reads the file and skips every upstream tool that only fed it.
+            cache_files: dict[tuple[str, str], Path] = {}
+            hit: set[str] = set()
+            for nid in order:
+                if not (nodes[nid].get("config") or {}).get("cacheRun"):
+                    continue
+                try:
+                    paths = {a: _cache_run_path(c, wf2, nid, a) for a in anchors_of(nid)}
+                except Exception:  # noqa: BLE001 - an uncompilable tool just runs normally
+                    continue
+                cache_files.update({(nid, a): p for a, p in paths.items()})
+                if all(p.exists() for p in paths.values()):
+                    hit.add(nid)
+            needed = set(order)
+            if hit:
+                feeds = {i: [e["target"] for e in edges if e["source"] == i] for i in order}
+                needed = {i for i in order if not feeds[i]}
+                stack = list(needed)
+                while stack:  # walk upstream from the sinks, stopping at cache hits
+                    cur = stack.pop()
+                    if cur in hit:
+                        continue
+                    for e in edges:
+                        if e["target"] == cur and e["source"] in nodes and e["source"] not in needed:
+                            needed.add(e["source"])
+                            stack.append(e["source"])
             for nid in order:
                 n = nodes.get(nid)
                 if n is None:
@@ -2091,6 +2172,21 @@ def run_graph(req: RunGraphRequest, request: Request):
                 tool = n.get("toolId", "")
                 cfg = n.get("config") or {}
                 if tool in DOC:
+                    continue
+                if nid not in needed:
+                    yield json.dumps({"nodeId": nid, "status": "skipped",
+                                      "reason": "cached downstream (Cache and Run)"}) + "\n"
+                    continue
+                if nid in hit:
+                    counts = {}
+                    for (cn, a), p in cache_files.items():
+                        if cn == nid:
+                            overrides[(nid, a)] = f"SELECT * FROM read_parquet('{p.as_posix()}')"
+                            counts[a] = c.execute(f"SELECT count(*) FROM read_parquet('{p.as_posix()}')").fetchone()[0]
+                    nodes_run += 1
+                    yield json.dumps({"nodeId": nid, "status": "done", "cached": True,
+                                      "rows": max(counts.values()) if counts else 0,
+                                      "counts": counts, "ms": 0}) + "\n"
                     continue
                 if cfg.get("disabled"):
                     yield json.dumps({"nodeId": nid, "status": "skipped",
@@ -2116,6 +2212,12 @@ def run_graph(req: RunGraphRequest, request: Request):
                                                lambda s: view_name(s.replace("upload:", "")),
                                                probe=_make_probe(c),
                                                overrides=overrides)
+                        if (nid, anchor) in cache_files:  # first run of a Cache and Run tool
+                            dst = cache_files[(nid, anchor)]
+                            tmp = dst.with_suffix(f".{os.getpid()}.tmp")
+                            c.execute(f"COPY ({sql}) TO '{tmp.as_posix()}' (FORMAT PARQUET)")
+                            os.replace(tmp, dst)
+                            sql = f"SELECT * FROM read_parquet('{dst.as_posix()}')"
                         if consumed(nid, anchor):
                             tbl = "_g_" + re.sub(r"\W", "_", f"{nid}_{anchor}")
                             c.execute(f'CREATE OR REPLACE TEMP TABLE "{tbl}" AS ({sql})')

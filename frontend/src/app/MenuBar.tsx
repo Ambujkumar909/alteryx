@@ -10,6 +10,7 @@ import type { Workflow } from '../shared/types';
 import { importYxmd, type YxmdImport } from '../shared/api';
 import { ImportAlteryx } from './ImportAlteryx';
 import { useFind } from './FindReplace';
+import { autoRecovered, openCopy, saveAsTemplate, templates } from '../shared/autosave';
 import { undo, redo, copyNodes, cutNodes, paste } from '../shared/history';
 
 interface MenuItem {
@@ -151,11 +152,42 @@ export function MenuBar() {
     else void run();
   };
 
+  // Designer's Align / Distribute on the selected tools, as one undo step.
+  const arrange = (how: 'left' | 'top' | 'hdist' | 'vdist') => {
+    const ids = new Set(selection());
+    const sel = store.getState().workflow.nodes.filter((n) => ids.has(n.id));
+    if (sel.length < 2) return;
+    const pos = new Map<string, { x: number; y: number }>();
+    if (how === 'left') sel.forEach((n) => pos.set(n.id, { x: Math.min(...sel.map((m) => m.x)), y: n.y }));
+    if (how === 'top') sel.forEach((n) => pos.set(n.id, { x: n.x, y: Math.min(...sel.map((m) => m.y)) }));
+    if (how === 'hdist' || how === 'vdist') {
+      const k = how === 'hdist' ? 'x' : 'y';
+      const order = [...sel].sort((a, b) => a[k] - b[k]);
+      const step = (order[order.length - 1]![k] - order[0]![k]) / (order.length - 1);
+      order.forEach((n, i) => pos.set(n.id, { ...n, [k]: Math.round(order[0]![k] + i * step) }));
+    }
+    store.setState((st) => ({
+      workflow: { ...st.workflow, nodes: st.workflow.nodes.map((n) => (pos.has(n.id) ? { ...n, ...pos.get(n.id)! } : n)) },
+    }));
+  };
+  const recovered = autoRecovered().slice(0, 5);
+  const tpls = templates().slice(0, 8);
+  const ago = (t: number) => new Date(t).toLocaleString();
+
   const MENUS: Record<string, MenuItem[]> = {
     File: [
       { label: 'New workflow', icon: 'FilePlus2', action: newWorkflow, shortcut: '⌘N' },
       { label: 'Open workflow…', icon: 'FolderOpen', action: openWorkflow, shortcut: '⌘O' },
       { label: 'Save workflow', icon: 'Save', action: saveWorkflow, shortcut: '⌘S' },
+      {
+        label: 'Save as template…', icon: 'LayoutTemplate',
+        action: () => {
+          const name = window.prompt('Template name', store.getState().workflow.name);
+          if (name) saveAsTemplate(name);
+        },
+      },
+      ...tpls.map((t) => ({ label: `New from template: ${t.name}`, icon: 'LayoutTemplate', action: () => openCopy(t, true) })),
+      ...recovered.map((r) => ({ label: `AutoRecovered: ${r.name} (${ago(r.savedAt)})`, icon: 'History', action: () => openCopy(r, false) })),
       { separator: true },
       { label: 'Add Input Data', icon: 'Database', action: () => addNode('velocity.input', 220, 220) },
       { label: 'Import data (CSV / JSON)…', icon: 'Upload', action: importData },
@@ -173,6 +205,10 @@ export function MenuBar() {
       { label: 'Copy', icon: 'Copy', action: () => copyNodes(selection()), shortcut: '⌘C' },
       { label: 'Paste', icon: 'ClipboardPaste', action: () => void paste(), shortcut: '⌘V' },
       { label: 'Duplicate node', icon: 'CopyPlus', action: duplicateSelected, shortcut: '⌘D' },
+      { label: 'Align left', icon: 'AlignStartVertical', action: () => arrange('left') },
+      { label: 'Align top', icon: 'AlignStartHorizontal', action: () => arrange('top') },
+      { label: 'Distribute horizontally', icon: 'AlignHorizontalDistributeCenter', action: () => arrange('hdist') },
+      { label: 'Distribute vertically', icon: 'AlignVerticalDistributeCenter', action: () => arrange('vdist') },
       { label: 'Find…', icon: 'Search', action: () => useFind.getState().open('find'), shortcut: '⌘F' },
       { label: 'Replace…', icon: 'Replace', action: () => useFind.getState().open('replace'), shortcut: '⌘H' },
       { label: 'Delete selected', icon: 'Trash2', action: deleteSelected, shortcut: 'Del' },

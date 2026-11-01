@@ -73,7 +73,7 @@ export function InputSourcePicker({ value, onChange }: Props) {
       <input
         ref={fileRef}
         type="file"
-        accept=".csv,.tsv,.txt,.tab,.psv,.json,.ndjson,.xlsx,.xls,.xlsb,.xlsm,.ods,.yxdb"
+        accept=".csv,.tsv,.txt,.tab,.psv,.json,.ndjson,.xlsx,.xls,.xlsb,.xlsm,.ods,.yxdb,.zip,.gz"
         style={{ display: 'none' }}
         onChange={onFile}
       />

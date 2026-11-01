@@ -44,6 +44,13 @@ class VelError(Exception):
     pass
 
 
+from contextvars import ContextVar  # noqa: E402
+
+# Workflow constants visible to the expression being compiled:
+# {"user.region": ("West", False), "engine.tempfilepath": (..., False)}
+CONSTANTS: ContextVar[dict] = ContextVar("velocity_constants", default={})
+
+
 import re as _re
 _NUM_LIT = _re.compile(r"^\(*[-+]?\d+(\.\d+)?([eE][-+]?\d+)?\)*$")
 
@@ -62,7 +69,11 @@ STR_FNS = {
     "REPLACE", "REPLACECHAR", "REGEX_REPLACE", "REPLACEFIRST", "PADLEFT",
     "PADRIGHT", "TOSTRING", "DATETIMEFORMAT", "GETLEFT", "GETRIGHT", "GETWORD",
     "GETPART", "STRIPQUOTES", "MD5", "MD5_ASCII", "MD5_UNICODE", "MD5_UTF8",
-    "UUIDCREATE", "CHARFROMINT", "REGEX_REPLACECHAR",
+    "UUIDCREATE", "CHARFROMINT", "REGEX_REPLACECHAR", "DECOMPOSEUNICODEFORMATCH",
+    "ESCAPEXMLMETACHARACTERS", "INTTOBIN", "INTTOHEX", "CONVERTTOCODEPAGE",
+    "CONVERTFROMCODEPAGE", "UNICODENORMALIZE", "SOUNDEX", "SOUNDEX_DIGITS", "URLENCODE",
+    "URLENCODEUTF8", "GETENVIRONMENTVARIABLE", "READREGISTRYSTRING", "FILEADDPATHS",
+    "FILEGETDIR", "FILEGETEXT", "FILEGETNAME", "FILEGETFILENAME",
 }
 
 
@@ -290,6 +301,14 @@ class _Parser:
             esc = t[1].replace("'", "''")
             return f"'{esc}'"
         if t[0] == "col":
+            const = CONSTANTS.get().get(t[1].strip().lower())
+            if const is not None and "." in t[1]:
+                # [User.X] / [Engine.X]: Workflow Configuration constants
+                val, numeric = const
+                if numeric and _is_num_lit(val):
+                    return val
+                esc = val.replace("'", "''")
+                return f"'{esc}'"
             qc = getattr(self, "ident_quote", '"')
             if qc == "`":  # MySQL
                 return "`" + t[1].replace("`", "``") + "`"
@@ -332,6 +351,10 @@ class _Parser:
         return sql
 
     def _call(self, name, args):
+        if not getattr(self, "portable", False):
+            sql = _ayx_call(name, args)
+            if sql is not None:
+                return sql
         if name == "ROUND" and len(args) == 2:
             # Alteryx Round(x, mult) rounds to the nearest MULTIPLE of mult —
             # Round(x, 1) is nearest integer, Round(x, 0.01) is two decimals.
@@ -452,6 +475,309 @@ class _Parser:
                 raise VelError("Expected ELSEIF/ELSE/ENDIF")
         whens = " ".join(f"WHEN {c} THEN {th}" for c, th in parts)
         return f"(CASE {whens} ELSE {els} END)"
+
+
+def _v(a: str) -> str:
+    return f"CAST({a} AS VARCHAR)"
+
+
+def _d(a: str) -> str:
+    return f"TRY_CAST({a} AS DOUBLE)"
+
+
+def _i(a: str) -> str:
+    return f"CAST(trunc({_d(a)}) AS BIGINT)"
+
+
+def _opt(args: list, k: int) -> str:
+    return args[k] if len(args) > k else "NULL"
+
+
+def _dlist(items: list) -> str:
+    return "[" + ", ".join(_d(a) for a in items) + "]::DOUBLE[]"
+
+
+def _numeric(a: str) -> str:
+    """SQL test: is this value's type numeric (IsNumber; ToDate's day-count form)."""
+    return (f"(typeof({a}) IN ('DOUBLE','FLOAT','INTEGER','BIGINT','SMALLINT','TINYINT','HUGEINT',"
+            f"'UBIGINT','UINTEGER','USMALLINT','UTINYINT') OR typeof({a}) LIKE 'DECIMAL%')")
+
+
+def _is_zero_lit(a: str) -> bool:
+    return _unwrap(a) in ("0", "FALSE", "false")
+
+
+def _ci_test(fn: str, s: str, t: str, flag: str | None) -> str:
+    """Contains / StartsWith / EndsWith: case-insensitive unless the flag is 0."""
+    sens = f"{fn}({_v(s)}, {_v(t)})"
+    blind = f"{fn}(lower({_v(s)}), lower({_v(t)}))"
+    if flag is None or (_is_num_lit(flag) and not _is_zero_lit(flag)) or _unwrap(flag) in ("TRUE", "true"):
+        return blind
+    if _is_zero_lit(flag):
+        return sens
+    return f"(CASE WHEN {_d(flag)} = 0 THEN {sens} ELSE {blind} END)"
+
+
+# Alteryx formats that carry no date part parse to a Time, the rest to a DateTime.
+_DATE_SPECS = _re.compile(r"%[YybBhmdejaAD]")
+
+
+def _ayx_call(name: str, a: list) -> str | None:
+    """Alteryx-exact function semantics (DuckDB engine only).
+
+    Returns None for names handled by the generic path. The Python UDFs named
+    ayx_* live in ayx_functions.py; each follows Designer's help-page rules."""
+    n = len(a)
+    s0 = _v(a[0]) if n else "NULL"
+    # ---- strings
+    if name in ("CONTAINS", "STARTSWITH", "ENDSWITH") and n >= 2:
+        fn = {"CONTAINS": "contains", "STARTSWITH": "starts_with", "ENDSWITH": "ends_with"}[name]
+        return _ci_test(fn, a[0], a[1], a[2] if n > 2 else None)
+    if name == "GETLEFT":
+        return f"ayx_getleft({s0}, {_v(a[1])})"
+    if name == "GETRIGHT":
+        return f"ayx_getright({s0}, {_v(a[1])})"
+    if name == "GETPART":
+        return f"ayx_getpart({s0}, {_v(a[1])}, {_d(a[2])})"
+    if name == "GETWORD":
+        return f"ayx_getword({s0}, {_d(a[1])})"
+    if name == "COUNTWORDS":
+        return f"ayx_countwords({s0})"
+    if name == "FINDNTH":
+        return f"ayx_findnth({s0}, {_v(a[1])}, {_d(a[2])})"
+    if name == "FINDSTRING":
+        return f"(strpos({s0}, {_v(a[1])}) - 1)"
+    if name == "DECOMPOSEUNICODEFORMATCH":
+        return f"ayx_decompose({s0})"
+    if name == "MD5_ASCII":
+        return f"ayx_md5_ascii({s0})"
+    if name == "MD5_UNICODE":
+        return f"ayx_md5_unicode({s0})"
+    if name in ("MD5_UTF8", "MD5"):
+        return f"md5({s0})"
+    if name == "REGEX_MATCH":
+        return f"ayx_regex_match({s0}, {_v(a[1])}, {_d(_opt(a, 2))})"
+    if name == "REGEX_REPLACE":
+        return f"ayx_regex_replace({s0}, {_v(a[1])}, {_v(a[2])}, {_d(_opt(a, 3))})"
+    if name == "REGEX_COUNTMATCHES":
+        return f"ayx_regex_count({s0}, {_v(a[1])}, {_d(_opt(a, 2))})"
+    if name == "REPLACECHAR":
+        return f"ayx_replacechar({s0}, {_v(a[1])}, {_v(a[2])})"
+    if name == "REPLACEFIRST":
+        return f"ayx_replacefirst({s0}, {_v(a[1])}, {_v(a[2])})"
+    if name in ("LEFT", "RIGHT") and n == 2:
+        # a negative length leaves the string unchanged (DuckDB would drop characters)
+        return f"(CASE WHEN {_d(a[1])} < 0 THEN {s0} ELSE {name.lower()}({s0}, {_i(a[1])}) END)"
+    if name == "STRSPN":
+        return f"ayx_strspn({s0}, {_v(a[1])})"
+    if name == "STRCSPN":
+        return f"ayx_strcspn({s0}, {_v(a[1])})"
+    if name == "STRIPQUOTES":
+        return f"ayx_stripquotes({s0})"
+    if name in ("PADLEFT", "PADRIGHT"):
+        return f"ayx_{name.lower()}({s0}, {_d(a[1])}, {_v(_opt(a, 2))})"
+    if name == "ISLOWERCASE":
+        return f"ayx_islower({s0})"
+    if name == "ISUPPERCASE":
+        return f"ayx_isupper({s0})"
+    if name == "TRIM" and n == 1:
+        return f"trim({s0}, ' ' || chr(9) || chr(10) || chr(13))"
+    if name == "TRIMLEFT" and n == 1:
+        return f"ltrim({s0}, ' ' || chr(9) || chr(10) || chr(13))"
+    if name == "TRIMRIGHT" and n == 1:
+        return f"rtrim({s0}, ' ' || chr(9) || chr(10) || chr(13))"
+    if name == "ESCAPEXMLMETACHARACTERS":
+        return (f"replace(replace(replace(replace(replace({s0}, '&', '&amp;'), '\"', '&quot;'), "
+                f"'''', '&apos;'), '<', '&lt;'), '>', '&gt;')")
+    if name == "EQUALSTRINGS" and n == 2:
+        return f"({s0} IS NOT DISTINCT FROM {_v(a[1])})"
+    # ---- conversion
+    if name == "BINTOINT":
+        return f"ayx_bintoint({s0})"
+    if name == "HEXTONUMBER":
+        return f"ayx_hextonumber({s0})"
+    if name == "INTTOBIN":
+        return f"ayx_inttobin({_i(a[0])})"
+    if name == "INTTOHEX":
+        return f"ayx_inttohex({_i(a[0])})"
+    if name == "CHARFROMINT":
+        return f"ayx_charfromint({_d(a[0])})"
+    if name == "CHARTOINT":
+        return f"ayx_chartoint({s0})"
+    if name == "CONVERTTOCODEPAGE":
+        return f"ayx_tocodepage({s0}, {_d(a[1])})"
+    if name == "CONVERTFROMCODEPAGE":
+        return f"ayx_fromcodepage({s0}, {_d(a[1])})"
+    if name == "UNICODENORMALIZE":
+        return f"ayx_unicodenormalize({s0}, {_v(_opt(a, 1))})"
+    if name == "TONUMBER" and n >= 2:
+        return f"ayx_tonumber({s0}, {_d(a[1])}, {_d(_opt(a, 2))}, {_v(_opt(a, 3))})"
+    if name == "TOSTRING" and n >= 3 and not (_is_num_lit(a[2]) or _unwrap(a[2]) in ("TRUE", "FALSE")):
+        # the thousands / decimal separator form: ToString(x, 2, ".", ",")
+        return f"ayx_tostring({_d(a[0])}, {_d(a[1])}, {_v(a[2])}, {_v(_opt(a, 3))})"
+    if name == "TOSTRING" and n == 4:
+        return f"ayx_tostring({_d(a[0])}, {_d(a[1])}, {_v(a[2])}, {_v(a[3])})"
+    # ---- datetime
+    if name in ("DATEADD", "DATETIMEADD"):
+        return f"ayx_dtadd({s0}, {_d(a[1])}, {_v(a[2])})"
+    if name in ("DATEDIFF", "DATETIMEDIFF"):
+        return f"ayx_dtdiff({s0}, {_v(a[1])}, {_v(a[2])})"
+    if name == "DATETIMETRIM":
+        return f"ayx_dttrim({s0}, {_v(a[1])})"
+    if name == "DATETIMESECONDS":
+        return f"ayx_dtseconds({s0})"
+    if name == "DATETIMEQUARTER":
+        return f"ayx_dtquarter({s0}, {_d(_opt(a, 1))})"
+    if name in ("DATETIMEWEEKNUM", "DATETIMEWEEK"):
+        return f"ayx_dtweeknum({s0}, {_d(_opt(a, 1))})"
+    if name == "DATETIMEWORKDAYS":
+        return f"ayx_dtworkdays({s0}, {_v(a[1])}, {_d(_opt(a, 2))})"
+    if name == "DATETIMETOUTC":
+        return f"ayx_dttoutc({s0}, {_v(_opt(a, 1))})"
+    if name == "DATETIMETOLOCAL":
+        return f"ayx_dttolocal({s0}, {_v(_opt(a, 1))})"
+    if name == "DATETIMEFIRSTOFMONTH":
+        return "CAST(date_trunc('month', now()) AS TIMESTAMP)"
+    if name == "DATETIMELASTOFMONTH":
+        return "(CAST(last_day(now()) AS TIMESTAMP) + INTERVAL '23:59:59')"
+    if name in ("DATETIMESTART", "DATETIMENOWPRECISE"):
+        return "CAST(now() AS TIMESTAMP)"
+    if name in ("NOW", "DATETIMENOW"):
+        return "CAST(now() AS TIMESTAMP)" if n == 0 else f"ayx_dttolocal(CAST(CAST(now() AS TIMESTAMP) AS VARCHAR), {_v(a[0])})"
+    if name == "DATETIMEFORMAT":
+        return f"ayx_dtformat({s0}, {_v(a[1])}, {_v(_opt(a, 2))}, {_v(_opt(a, 3))})"
+    if name == "DATETIMEPARSE":
+        call = f"ayx_dtparse_text({s0}, {_v(a[1])}, {_v(_opt(a, 2))}, {_v(_opt(a, 3))})"
+        fmt = _unwrap(a[1])
+        if fmt.startswith("'") and not _DATE_SPECS.search(fmt):
+            return f"TRY_CAST({call} AS TIME)"
+        return f"TRY_CAST({call} AS TIMESTAMP)"
+    if name in ("TODATE", "TODATETIME"):
+        # a number is a day count from 1899-12-30 (the fraction is the time of day)
+        fn = "ayx_todate" if name == "TODATE" else "ayx_todatetime"
+        return f"(CASE WHEN {_numeric(a[0])} THEN {fn}_n({_d(a[0])}) ELSE {fn}({s0}) END)"
+    # ---- math
+    if name == "ROUND" and n == 2:
+        # Alteryx: scale by 1/mult, round halves UP (Round(-1.5, 1) = -1), scale back.
+        # Multiplying by the inverse keeps Round(1.25, 0.1) = 1.3 (1.25 * 10 is exact)
+        # without nudging float sums like 720020.4999999 up to the next whole number.
+        q = f"({_d(a[0])} * (1.0 / ({_d(a[1])})))"
+        return f"round(floor({q} + 0.5) * ({_d(a[1])}), 10)"
+    if name in ("CEIL", "CEILING", "FLOOR") and n == 2:
+        fn = "floor" if name == "FLOOR" else "ceil"
+        return f"round({fn}(round({_d(a[0])} / ({_d(a[1])}), 9)) * ({_d(a[1])}), 10)"
+    if name == "MOD" and n == 2:
+        # integer operation: both sides truncated; a divisor that truncates to 0 gives Null
+        return f"(CASE WHEN {_i(a[1])} = 0 THEN NULL ELSE {_i(a[0])} % {_i(a[1])} END)"
+    if name == "RANDINT":
+        return f"CAST(floor(random() * ({_d(a[0])} + 1)) AS BIGINT)"
+    if name == "AVERAGENONNULL":
+        return f"list_avg({_dlist(a)})"
+    if name == "MEDIAN":
+        return f"list_median({_dlist(a)})"
+    if name == "DISTANCE":
+        return f"ayx_distance({', '.join(_d(x) for x in a)})"
+    if name == "SMARTROUND":
+        return f"ayx_smartround({_d(a[0])})"
+    if name == "BOUND":
+        return f"(CASE WHEN {a[0]} < {a[1]} THEN {a[1]} WHEN {a[0]} > {a[2]} THEN {a[2]} ELSE {a[0]} END)"
+    if name == "BETWEEN" and n == 3:
+        if any(_unwrap(x).startswith("'") for x in a):
+            return f"(lower({_v(a[0])}) BETWEEN lower({_v(a[1])}) AND lower({_v(a[2])}))"
+        return f"({a[0]} BETWEEN {a[1]} AND {a[2]})"
+    if name == "MAXIDX":
+        return f"(list_position({_dlist(a)}, list_max({_dlist(a)})) - 1)"
+    if name == "MINIDX":
+        return f"(list_position({_dlist(a)}, list_min({_dlist(a)})) - 1)"
+    if name == "TOPNIDX":
+        return f"ayx_topnidx({_d(a[0])}, {_dlist(a[1:])})"
+    if name == "GETVAL":
+        return f"[{', '.join(a[1:])}][{_i(a[0])} + 1]"
+    if name == "RANGEMEDIAN":
+        return f"ayx_rangemedian({_dlist(a)})"
+    # ---- bitwise (64-bit two's complement integers)
+    if name == "BINARYAND":
+        return f"({_i(a[0])} & {_i(a[1])})"
+    if name == "BINARYOR":
+        return f"({_i(a[0])} | {_i(a[1])})"
+    if name == "BINARYXOR":
+        return f"xor({_i(a[0])}, {_i(a[1])})"
+    if name == "BINARYNOT":
+        return f"(~{_i(a[0])})"
+    if name == "SHIFTLEFT":
+        return f"ayx_shiftleft({_d(a[0])}, {_d(a[1])})"
+    if name == "SHIFTRIGHT":
+        return f"ayx_shiftright({_d(a[0])}, {_d(a[1])})"
+    # ---- tests
+    if name == "ISEMPTY":
+        return f"({a[0]} IS NULL OR {s0} = '')"
+    if name == "ISINTEGER":
+        return f"coalesce({_d(a[0])} = trunc({_d(a[0])}), FALSE)"
+    if name == "ISNUMBER":
+        return _numeric(a[0])
+    if name == "ISSTRING":
+        return f"(typeof({a[0]}) = 'VARCHAR')"
+    if name == "ISSPATIALOBJ":
+        return f"(typeof({a[0]}) = 'GEOMETRY')"
+    if name == "COMPAREDICTIONARY":
+        return f"ayx_comparedictionary({s0}, {_v(a[1])})"
+    if name == "COMPAREDIGITS":
+        return f"ayx_comparedigits({_d(a[0])}, {_d(a[1])}, {_d(a[2])})"
+    if name == "COMPAREEPSILON":
+        return f"(abs({_d(a[0])} - {_d(a[1])}) <= {_d(a[2])})"
+    # ---- specialized
+    if name in ("SOUNDEX", "SOUNDEX_DIGITS"):
+        return f"ayx_{name.lower()}({s0})"
+    if name == "URLENCODE":
+        return f"ayx_urlencode({s0})"
+    if name == "URLENCODEUTF8":
+        return f"ayx_urlencode_utf8({s0})"
+    if name == "GETENVIRONMENTVARIABLE":
+        return f"ayx_env({s0})"
+    if name == "READREGISTRYSTRING":
+        return _opt(a, 2) if n > 2 else "''"  # no Windows registry on the engine host
+    if name == "MESSAGE" and n == 3:
+        return a[2]  # the returnValue; the message itself is surfaced by the Formula tool
+    # ---- files
+    if name == "FILEADDPATHS":
+        return f"ayx_fileaddpaths({s0}, {_v(a[1])})"
+    if name in ("FILEGETDIR", "FILEGETEXT", "FILEEXISTS"):
+        return f"ayx_{name.lower()}({s0})"
+    if name in ("FILEGETNAME", "FILEGETFILENAME"):
+        return f"ayx_filegetname({s0})"
+    # ---- finance
+    fin5 = {"FINANCEFV": "ayx_fv", "FINANCEPV": "ayx_pv", "FINANCEPMT": "ayx_pmt",
+            "FINANCENPER": "ayx_nper", "FINANCERATE": "ayx_rate"}
+    if name in fin5:
+        full = (a + ["0"] * 5)[:5]
+        return f"{fin5[name]}({', '.join(_d(x) for x in full)})"
+    if name == "FINANCECAGR":
+        return f"(pow({_d(a[1])} / {_d(a[0])}, 1.0 / {_d(a[2])}) - 1)"
+    if name == "FINANCEEFFECTIVERATE":
+        return f"(pow(1 + {_d(a[0])} / {_d(a[1])}, {_d(a[1])}) - 1)"
+    if name == "FINANCENOMINALRATE":
+        return f"({_d(a[1])} * (pow(1 + {_d(a[0])}, 1.0 / {_d(a[1])}) - 1))"
+    if name == "FINANCENPV":
+        return f"ayx_npv({_d(a[0])}, {_dlist(a[1:])})"
+    if name == "FINANCEIRR":
+        return f"ayx_irr({_dlist(a)})"
+    if name == "FINANCEMIRR":
+        return f"ayx_mirr({_d(a[0])}, {_d(a[1])}, {_dlist(a[2:])})"
+    if name == "FINANCEFVSCHEDULE":
+        return f"ayx_fvschedule({_d(a[0])}, {_dlist(a[1:])})"
+
+    def vals_dates(rest):
+        return _dlist(rest[0::2]), "[" + ", ".join(_v(x) for x in rest[1::2]) + "]::VARCHAR[]"
+    if name == "FINANCEXIRR":
+        v, d = vals_dates(a)
+        return f"ayx_xirr({v}, {d})"
+    if name == "FINANCEXNPV":
+        v, d = vals_dates(a[1:])
+        return f"ayx_xnpv({_d(a[0])}, {v}, {d})"
+    if name == "FINANCEMXIRR":
+        v, d = vals_dates(a[2:])
+        return f"ayx_mxirr({_d(a[0])}, {_d(a[1])}, {v}, {d})"
+    return None
 
 
 def vel_to_sql(src: str, portable: bool = False, ident_quote: str = '"') -> str:

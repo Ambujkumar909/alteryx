@@ -18,9 +18,10 @@ import {
 import { ToolNode } from './ToolNode';
 import { FlowEdge } from './FlowEdge';
 import { CanvasOverlay } from './CanvasOverlay';
-import { useStore } from '../../shared/store';
+import { containedIds, useStore } from '../../shared/store';
 import { useTheme } from '../../shared/theme';
 import { getTool, categoryColorVar } from '../../shared/registry';
+import { undo, redo, copyNodes, cutNodes, paste } from '../../shared/history';
 import './canvas.css';
 
 const nodeTypes = { tool: ToolNode };
@@ -51,24 +52,33 @@ export function CanvasView() {
 
   const [rfNodes, setRfNodes, onNodesChange] = useNodesState<RFNode<NData>>([]);
   const [rfEdges, setRfEdges, onEdgesChange] = useEdgesState<RFEdge>([]);
+  const rfNodesRef = useRef(rfNodes);
+  rfNodesRef.current = rfNodes;
 
-  // structural signature: rebuild local RF nodes only when the id set changes
-  const nodeSig = workflow.nodes.map((n) => n.id).join('|');
+  // structural signature: rebuild local RF nodes when the tool set or a committed
+  // position changes (undo / paste move tools without changing the id set)
+  const nodeSig = workflow.nodes.map((n) => `${n.id}@${n.x},${n.y}${n.config.folded ? 'F' : ''}`).join('|');
   useEffect(() => {
-    setRfNodes(
-      workflow.nodes.map((n) => ({
+    setRfNodes((prev) => {
+      const wasSel = new Set(prev.filter((p) => p.selected).map((p) => p.id));
+      // a folded (collapsed) container hides the tools it frames, like Designer
+      const folded = new Set(
+        workflow.nodes.filter((n) => n.config.folded).flatMap((n) => containedIds(n, workflow.nodes)),
+      );
+      return workflow.nodes.map((n) => ({
         id: n.id,
         type: 'tool',
         position: { x: n.x, y: n.y },
         data: {} as NData,
-        selected: n.id === selectedNodeId,
+        selected: n.id === selectedNodeId || wasSel.has(n.id),
+        hidden: folded.has(n.id),
         // A container frames the tools inside it, so it has to sit behind them.
         // Containers and note panels frame/annotate the tools, so they sit behind.
         ...(n.toolId === 'velocity.container' || n.toolId === 'velocity.comment'
           ? { zIndex: -1 }
           : {}),
-      })),
-    );
+      }));
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [nodeSig]);
 
@@ -145,6 +155,29 @@ export function CanvasView() {
     },
     [screenToFlowPosition, addNode],
   );
+
+  // Edit shortcuts: undo/redo and cut/copy/paste of the selected tools.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const el = e.target as HTMLElement;
+      if (!(e.ctrlKey || e.metaKey) || el?.tagName === 'INPUT' || el?.tagName === 'TEXTAREA' || el?.isContentEditable) return;
+      const k = e.key.toLowerCase();
+      const sel = () => {
+        const ids = rfNodesRef.current.filter((n) => n.selected).map((n) => n.id);
+        const one = useStore.getState().selectedNodeId;
+        return ids.length ? ids : one ? [one] : [];
+      };
+      if (k === 'z' && !e.shiftKey) undo();
+      else if (k === 'y' || (k === 'z' && e.shiftKey)) redo();
+      else if (k === 'c') copyNodes(sel());
+      else if (k === 'x') cutNodes(sel());
+      else if (k === 'v') paste();
+      else return;
+      e.preventDefault();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
   const onEdgesDelete = useCallback((eds: RFEdge[]) => eds.forEach((e) => removeEdge(e.id)), [removeEdge]);
   const onNodesDelete = useCallback((nds: RFNode<NData>[]) => nds.forEach((n) => removeNode(n.id)), [removeNode]);

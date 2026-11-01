@@ -19,3 +19,4 @@ xhtml2pdf==0.2.16
 weasyprint==64.1
 PyJWT==2.10.1
 argon2-cffi==23.1.0
+tzdata==2024.2

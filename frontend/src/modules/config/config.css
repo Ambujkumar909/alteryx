@@ -1089,3 +1089,38 @@
 .v-dynname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .v-dynrows { color: var(--v-text-dim); font-variant-numeric: tabular-nums; font-size: var(--fs-11, 11px); }
 .v-dyntotal { font-size: var(--fs-12); color: var(--v-text-dim); padding: 2px 2px 0; }
+
+/* Workflow Configuration (no tool selected) */
+.v-wfc-tabs {
+  display: flex;
+  gap: 2px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--v-line-soft);
+}
+.v-wfc-tabs button {
+  border: 0;
+  background: transparent;
+  color: var(--v-text-muted);
+  padding: 8px 10px;
+  font-size: var(--fs-12);
+  cursor: pointer;
+  border-bottom: 2px solid transparent;
+}
+.v-wfc-tabs button.on {
+  color: var(--v-text);
+  border-bottom-color: var(--v-brand);
+}
+.v-wfc-const {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto auto;
+  gap: 6px;
+  align-items: center;
+  margin-bottom: 6px;
+}
+.v-wfc-const label {
+  font-size: var(--fs-11);
+  color: var(--v-text-muted);
+  display: inline-flex;
+  gap: 3px;
+  align-items: center;
+}

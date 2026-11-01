@@ -6,6 +6,7 @@ import { CanvasView } from '../modules/canvas/CanvasView';
 import { ConfigPanel } from '../modules/config/ConfigPanel';
 import { BottomDock } from '../modules/preview/BottomDock';
 import { CommandPalette } from './CommandPalette';
+import { FindReplace, useFind } from './FindReplace';
 import { AdminPanel } from './AdminPanel';
 import { MustChangeGate } from './MustChangeGate';
 import { ErrorBoundary } from '../shared/ui/ErrorBoundary';
@@ -27,6 +28,9 @@ export function App() {
       if (mod && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setPalette(true);
+      } else if (mod && !typing && (e.key.toLowerCase() === 'f' || e.key.toLowerCase() === 'h')) {
+        e.preventDefault();
+        useFind.getState().open(e.key.toLowerCase() === 'f' ? 'find' : 'replace');
       } else if (mod && e.key === 'Enter') {
         e.preventDefault();
         void run();
@@ -60,6 +64,7 @@ export function App() {
           )}
         </div>
         <CommandPalette />
+        <FindReplace />
         <AdminPanel />
         <MustChangeGate />
       </div>

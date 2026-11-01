@@ -125,6 +125,7 @@ export function ImportAlteryx({ result, onClose }: { result: YxmdImport; onClose
         return cfg === n.config ? n : { ...n, config: cfg };
       }),
       edges: result.edges,
+      settings: result.settings,
     } as unknown as Workflow;
     loadWorkflow(wf);
     onClose();

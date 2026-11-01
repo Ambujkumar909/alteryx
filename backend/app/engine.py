@@ -6,7 +6,44 @@ whole graph. No data is materialized between tools. Preview = wrap + LIMIT.
 from __future__ import annotations
 import re
 from typing import Callable
-from .vel import vel_to_sql
+from .vel import CONSTANTS, vel_to_sql
+
+
+_NUM_CELL = re.compile(r"^[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?$")
+
+
+def text_input_sql(text: str) -> str:
+    """Text Input rows (inline CSV, header first) as a VALUES query.
+
+    A column whose every non-blank cell is numeric becomes DOUBLE (BIGINT when all
+    whole), the rest VARCHAR; a blank cell is Null — the same typing the browser
+    engine applies, so a workflow previews and runs identically."""
+    import csv
+    import io
+    rows = [r for r in csv.reader(io.StringIO(text.replace("\r", ""))) if r]
+    if not rows:
+        return "SELECT NULL AS \"Field1\" WHERE FALSE"
+    head, body = rows[0], rows[1:]
+    cols = []
+    for j, name in enumerate(head):
+        cells = [(r[j] if j < len(r) else "").strip() for r in body]
+        filled = [c for c in cells if c != ""]
+        if filled and all(_NUM_CELL.match(c) for c in filled):
+            whole = all(re.fullmatch(r"[-+]?\d+", c) for c in filled)
+            cols.append((name, "BIGINT" if whole else "DOUBLE"))
+        else:
+            cols.append((name, "VARCHAR"))
+    if not body:
+        return "SELECT " + ", ".join(f"CAST(NULL AS {t}) AS {q(n)}" for n, t in cols) + " WHERE FALSE"
+
+    def cell(r, j, t):
+        v = r[j] if j < len(r) else ""
+        if (v.strip() if t != "VARCHAR" else v) == "":
+            return f"CAST(NULL AS {t})"
+        return f"CAST({v.strip()} AS {t})" if t != "VARCHAR" else "'" + v.replace("'", "''") + "'"
+    values = ", ".join("(" + ", ".join(cell(r, j, t) for j, (_, t) in enumerate(cols)) + ")" for r in body)
+    names = ", ".join(q(n) for n, _ in cols)
+    return f"SELECT * FROM (VALUES {values}) AS t({names})"
 
 
 def q(name: str) -> str:
@@ -423,7 +460,9 @@ class Compiler:
             return f"SELECT * FROM ({sql}) LIMIT {lim}" if lim > 0 else sql
 
         if tool == "velocity.textinput":
-            return "SELECT NULL WHERE FALSE"  # handled client-side; placeholder
+            sql = text_input_sql(str(cfg.get("csv") or ""))
+            lim = int(cfg.get("limit", 0) or 0)
+            return f"SELECT * FROM ({sql}) LIMIT {lim}" if lim > 0 else sql
 
         if tool in ("velocity.browse", "velocity.output", "velocity.chart"):
             return f"SELECT * FROM ({self.one_input(node_id)})"
@@ -1878,4 +1917,78 @@ class Compiler:
 def compile_workflow(workflow: dict, node_id: str, anchor: str, resolve_source: Callable[[str], str],
                      probe: "Callable[[str, bool], list[dict]] | None" = None,
                      overrides: "dict[tuple[str, str], str] | None" = None) -> str:
-    return Compiler(workflow, resolve_source, probe, overrides).sql_for(node_id, anchor)
+    wf = apply_settings(workflow)
+    token = CONSTANTS.set(constants_of(wf))
+    try:
+        return Compiler(wf, resolve_source, probe, overrides).sql_for(node_id, anchor)
+    finally:
+        CONSTANTS.reset(token)
+
+
+# ------------------------------------------------- Workflow Configuration ---
+# Designer's Workflow Configuration > Runtime / Constants, carried as
+# workflow["settings"]: {recordLimit, disableBrowse, disableOutput, cancelOnError,
+# constants: [{name: "User.X", value, numeric}], meta: {...}}.
+
+INPUT_TOOLS = {"velocity.input", "velocity.dbinput", "velocity.textinput", "velocity.dynamicinput",
+               "velocity.gsheets", "velocity.restinput", "velocity.deltaread", "velocity.s3input"}
+OUTPUT_TOOLS = {"velocity.output", "velocity.dboutput", "velocity.deltawrite", "velocity.s3output",
+                "velocity.render", "velocity.emailsend", "velocity.indb.write"}
+
+
+def constants_of(wf: dict) -> dict[str, tuple[str, bool]]:
+    """{'user.x': (value, numeric)} — the workflow's user constants plus the Engine.* ones."""
+    import tempfile
+    out = {
+        "engine.tempfilepath": (tempfile.gettempdir(), False),
+        "engine.workflowdirectory": ("", False),
+        "engine.workflowfilename": (str(wf.get("name") or ""), False),
+        "engine.modulename": (str(wf.get("name") or ""), False),
+        "engine.version": ("2025.2", False),
+        "engine.guiinteraction": ("0", True),
+        "engine.iterationnumber": ("0", True),
+    }
+    for c in (wf.get("settings") or {}).get("constants") or []:
+        name = str(c.get("name") or "").strip()
+        if not name:
+            continue
+        if "." not in name:
+            name = "User." + name
+        out[name.lower()] = (str(c.get("value") if c.get("value") is not None else ""), bool(c.get("numeric")))
+    return out
+
+
+_PCT_CONST = re.compile(r"%((?:User|Engine|Question)\.[^%]+)%", re.I)
+
+
+def _subst(v, consts):
+    if isinstance(v, str):
+        return _PCT_CONST.sub(lambda m: consts.get(m.group(1).lower(), (m.group(0), False))[0], v)
+    if isinstance(v, list):
+        return [_subst(x, consts) for x in v]
+    if isinstance(v, dict):
+        return {k: _subst(x, consts) for k, x in v.items()}
+    return v
+
+
+def apply_settings(wf: dict) -> dict:
+    """Apply Workflow Configuration to a workflow (idempotent; returns a new dict)."""
+    st = wf.get("settings") or {}
+    lim = int(st.get("recordLimit") or 0)
+    off = (set() if not st.get("disableBrowse") else {"velocity.browse"}) | \
+          (OUTPUT_TOOLS if st.get("disableOutput") else set())
+    consts = constants_of(wf)
+    has_pct = "%" in str(wf.get("nodes"))
+    if not lim and not off and not has_pct:
+        return wf
+    nodes = []
+    for n in wf.get("nodes", []):
+        cfg = _subst(dict(n.get("config") or {}), consts) if has_pct else dict(n.get("config") or {})
+        tool = n.get("toolId", "")
+        if tool in off:
+            cfg["disabled"] = True
+        if lim and tool in INPUT_TOOLS:
+            cur = int(cfg.get("limit") or 0)
+            cfg["limit"] = min(cur, lim) if cur > 0 else lim
+        nodes.append({**n, "config": cfg})
+    return {**wf, "nodes": nodes}

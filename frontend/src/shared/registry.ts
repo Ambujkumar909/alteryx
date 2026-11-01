@@ -117,6 +117,7 @@ export const TOOLS: ToolMeta[] = [
           { value: 'json', label: 'JSON (.json)' },
           { value: 'ndjson', label: 'NDJSON (.ndjson)' },
           { value: 'parquet', label: 'Parquet (.parquet)' },
+          { value: 'yxdb', label: 'Alteryx Database (.yxdb)' },
           { value: 'arrow', label: 'Arrow (.arrow)' },
         ],
       }),

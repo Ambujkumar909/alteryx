@@ -1,0 +1,394 @@
+<?xml version="1.0"?>
+<AlteryxDocument yxmdVer="2025.1" RunE2="T">
+  <Nodes>
+    <Node ToolID="1">
+      <GuiSettings Plugin="AlteryxBasePluginsGui.TextInput.TextInput"><Position x="54" y="90" /></GuiSettings>
+      <Properties><Configuration><NumRows value="1" /><Fields><Field name="row" /></Fields>
+        <Data><r><c>1</c></r></Data></Configuration></Properties>
+      <EngineSettings EngineDll="AlteryxBasePluginsEngine.dll" EngineDllEntryPoint="AlteryxTextInput" />
+    </Node>
+    <Node ToolID="2">
+      <GuiSettings Plugin="AlteryxBasePluginsGui.Formula.Formula"><Position x="174" y="90" /></GuiSettings>
+      <Properties><Configuration><FormulaFields>
+        <FormulaField expression="Contains('123ABC', 'ABC')" field="c0" size="1000" type="V_WString" />
+        <FormulaField expression="Contains('123ABC', 'abc')" field="c1" size="1000" type="V_WString" />
+        <FormulaField expression="Contains('123ABC', 'abc', 0)" field="c2" size="1000" type="V_WString" />
+        <FormulaField expression='CountWords("Basic Variables Households")' field="c3" size="1000" type="V_WString" />
+        <FormulaField expression='CountWords("Basic Variables Age:Female (Pop)Age 1")' field="c4" size="1000" type="V_WString" />
+        <FormulaField expression='DecomposeUnicodeForMatch("Prénoms français")' field="c5" size="1000" type="V_WString" />
+        <FormulaField expression="EndsWith('123ABC', 'ABC')" field="c6" size="1000" type="V_WString" />
+        <FormulaField expression="EndsWith('123ABC', 'abc')" field="c7" size="1000" type="V_WString" />
+        <FormulaField expression="EndsWith('123ABC', 'abc', 0)" field="c8" size="1000" type="V_WString" />
+        <FormulaField expression='FindNth("Hello World","o",2)' field="c9" size="1000" type="V_WString" />
+        <FormulaField expression='FindNth("Hello World","World",1)' field="c10" size="1000" type="V_WString" />
+        <FormulaField expression='FindNth("Hello World","o",1.8)' field="c11" size="1000" type="V_WString" />
+        <FormulaField expression='FindNth("Hello World","world",1)' field="c12" size="1000" type="V_WString" />
+        <FormulaField expression='FindNth("Hello World","l",0)' field="c13" size="1000" type="V_WString" />
+        <FormulaField expression='FindNth("Hello World","l",-1)' field="c14" size="1000" type="V_WString" />
+        <FormulaField expression='FindNth("Hello World", Null(), 1)' field="c15" size="1000" type="V_WString" />
+        <FormulaField expression='FindString("John Smith", "John")' field="c16" size="1000" type="V_WString" />
+        <FormulaField expression='FindString("Michael John Smith", "John")' field="c17" size="1000" type="V_WString" />
+        <FormulaField expression='FindString("David Smith", "John")' field="c18" size="1000" type="V_WString" />
+        <FormulaField expression='GetLeft("Automated Analytics for All", " ")' field="c19" size="1000" type="V_WString" />
+        <FormulaField expression='GetLeft("Enable fast, confident decisions across the enterprise.", ",")' field="c20" size="1000" type="V_WString" />
+        <FormulaField expression='GetLeft("Automated Analytics for All", "for")' field="c21" size="1000" type="V_WString" />
+        <FormulaField expression='GetLeft("Automated Analytics for All", "fOr")' field="c22" size="1000" type="V_WString" />
+        <FormulaField expression='GetPart("Automated Analytics for All", " ", 1)' field="c23" size="1000" type="V_WString" />
+        <FormulaField expression='GetPart("Automated Analytics for All", " ", 0)' field="c24" size="1000" type="V_WString" />
+        <FormulaField expression='GetPart("Enable fast, confident decisions across the enterprise.", ", ", 5)' field="c25" size="1000" type="V_WString" />
+        <FormulaField expression='GetPart("January 1, 2023", " ", 2)' field="c26" size="1000" type="V_WString" />
+        <FormulaField expression='GetRight("Automated Analytics for All", " ")' field="c27" size="1000" type="V_WString" />
+        <FormulaField expression='GetRight("Enable fast, confident decisions across the enterprise.", ",")' field="c28" size="1000" type="V_WString" />
+        <FormulaField expression='GetRight("Automated Analytics for All", "for")' field="c29" size="1000" type="V_WString" />
+        <FormulaField expression='GetRight("Automated Analytics for All", "fOr")' field="c30" size="1000" type="V_WString" />
+        <FormulaField expression='GetWord("Basic Variables Households", 0)' field="c31" size="1000" type="V_WString" />
+        <FormulaField expression='GetWord("Basic Variables Households", 1)' field="c32" size="1000" type="V_WString" />
+        <FormulaField expression='Left("92688", 3)' field="c33" size="1000" type="V_WString" />
+        <FormulaField expression='Left("92688", -1)' field="c34" size="1000" type="V_WString" />
+        <FormulaField expression='Length("92688")' field="c35" size="1000" type="V_WString" />
+        <FormulaField expression='LowerCase("M1P 1G6")' field="c36" size="1000" type="V_WString" />
+        <FormulaField expression='Md5_Ascii("Lá")' field="c37" size="1000" type="V_WString" />
+        <FormulaField expression='Md5_Ascii("Lá☢")' field="c38" size="1000" type="V_WString" />
+        <FormulaField expression='Md5_Unicode("Lá")' field="c39" size="1000" type="V_WString" />
+        <FormulaField expression='Md5_Utf8("Lá")' field="c40" size="1000" type="V_WString" />
+        <FormulaField expression='PadLeft("M", 4, "x")' field="c41" size="1000" type="V_WString" />
+        <FormulaField expression='PadRight("M", 4, "x")' field="c42" size="1000" type="V_WString" />
+        <FormulaField expression='REGEX_Match("123-45-6789", "\d{3}-\d{2}-\d{4}")' field="c43" size="1000" type="V_WString" />
+        <FormulaField expression="REGEX_Replace(&quot;Don't reveal your Social Security number, 123-45-6789&quot;,&quot;\d{3}-\d{2}-\d{4}&quot;, &quot;CLASSIFIED&quot;)" field="c44" size="1000" type="V_WString" />
+        <FormulaField expression='REGEX_Replace("Change all domain names from alteryx@Alteryx.com","@.*\.", "@extendthereach.")' field="c45" size="1000" type="V_WString" />
+        <FormulaField expression='REGEX_Replace("25 test","(\d+)\s.*","$1")' field="c46" size="1000" type="V_WString" />
+        <FormulaField expression='Replace("Good judgment comes from experience", "experience", "awareness")' field="c47" size="1000" type="V_WString" />
+        <FormulaField expression='ReplaceChar("abcdefb", "b", "_")' field="c48" size="1000" type="V_WString" />
+        <FormulaField expression='ReplaceChar("@a#b%c", "@,#,%", "_")' field="c49" size="1000" type="V_WString" />
+        <FormulaField expression='ReplaceFirst("abcdefb", "b", "_")' field="c50" size="1000" type="V_WString" />
+        <FormulaField expression='ReverseString("abcdefb")' field="c51" size="1000" type="V_WString" />
+        <FormulaField expression='Right("92688", 3)' field="c52" size="1000" type="V_WString" />
+        <FormulaField expression="StartsWith('ABC123', 'ABC')" field="c53" size="1000" type="V_WString" />
+        <FormulaField expression="StartsWith('ABC123', 'abc')" field="c54" size="1000" type="V_WString" />
+        <FormulaField expression="StartsWith('ABC123', 'abc', 0)" field="c55" size="1000" type="V_WString" />
+        <FormulaField expression="STRCSPN(&quot;Bob's Amaco&quot;, &quot;~!@#$%^&amp;*'()&quot;)" field="c56" size="1000" type="V_WString" />
+        <FormulaField expression='StripQuotes("Hello there")' field="c57" size="1000" type="V_WString" />
+        <FormulaField expression="StripQuotes(&quot;'Hello there,' she said.&quot;)" field="c58" size="1000" type="V_WString" />
+        <FormulaField expression='STRSPN("3034408896x105", "0123456789")' field="c59" size="1000" type="V_WString" />
+        <FormulaField expression='Substring("949-222-4356", 4, 8)' field="c60" size="1000" type="V_WString" />
+        <FormulaField expression='Substring("949-222-4356", 4, 6)' field="c61" size="1000" type="V_WString" />
+        <FormulaField expression='Substring("949-222-4356", 4)' field="c62" size="1000" type="V_WString" />
+        <FormulaField expression='TitleCase("john smith")' field="c63" size="1000" type="V_WString" />
+        <FormulaField expression='Trim("!see instructions!!!", "!")' field="c64" size="1000" type="V_WString" />
+        <FormulaField expression='Trim(" Test123 ")' field="c65" size="1000" type="V_WString" />
+        <FormulaField expression='TrimLeft("** special invitation ", " *")' field="c66" size="1000" type="V_WString" />
+        <FormulaField expression='TrimRight("John Smith ")' field="c67" size="1000" type="V_WString" />
+        <FormulaField expression='TrimRight("John Smith**","*")' field="c68" size="1000" type="V_WString" />
+        <FormulaField expression='Uppercase("John Smith")' field="c69" size="1000" type="V_WString" />
+        <FormulaField expression='CompareDictionary("apples","bananas")' field="c70" size="1000" type="V_WString" />
+        <FormulaField expression='CompareDictionary("APPLES","bananas")' field="c71" size="1000" type="V_WString" />
+        <FormulaField expression='CompareDictionary("apples","BANANAS")' field="c72" size="1000" type="V_WString" />
+        <FormulaField expression='CompareDictionary("Cherries","Bananas")' field="c73" size="1000" type="V_WString" />
+        <FormulaField expression='CompareDictionary("Bananas","bananas")' field="c74" size="1000" type="V_WString" />
+        <FormulaField expression='CompareDictionary("2","10")' field="c75" size="1000" type="V_WString" />
+        <FormulaField expression='CompareDictionary("minus -2","minus -10")' field="c76" size="1000" type="V_WString" />
+        <FormulaField expression='CompareDictionary("minus-2","minus-10")' field="c77" size="1000" type="V_WString" />
+        <FormulaField expression='CompareDictionary("pi 3.14","pi 6.28e-1")' field="c78" size="1000" type="V_WString" />
+        <FormulaField expression='CompareDictionary("12.00","12.0")' field="c79" size="1000" type="V_WString" />
+        <FormulaField expression='CompareDictionary("a", "À")' field="c80" size="1000" type="V_WString" />
+        <FormulaField expression='CompareDictionary("n","ñ")' field="c81" size="1000" type="V_WString" />
+        <FormulaField expression='CompareDictionary("o","ñ")' field="c82" size="1000" type="V_WString" />
+        <FormulaField expression='CompareDictionary("ñ","Ñ")' field="c83" size="1000" type="V_WString" />
+        <FormulaField expression="CompareDigits(12345, 12444, 3)" field="c84" size="1000" type="V_WString" />
+        <FormulaField expression="CompareDigits(12345, 12445, 3)" field="c85" size="1000" type="V_WString" />
+        <FormulaField expression="CompareDigits(12.345, 12.347, 3)" field="c86" size="1000" type="V_WString" />
+        <FormulaField expression="CompareDigits(12.345, 12.435, 3)" field="c87" size="1000" type="V_WString" />
+        <FormulaField expression="CompareDigits(.91234, .91334, 3)" field="c88" size="1000" type="V_WString" />
+        <FormulaField expression="CompareEpsilon(123.456789101112, 123.456789101114, 0.0001)" field="c89" size="1000" type="V_WString" />
+        <FormulaField expression="CompareEpsilon(123.456, 123.456789101112, 0.0001)" field="c90" size="1000" type="V_WString" />
+        <FormulaField expression="EqualStrings('Hello','Hello')" field="c91" size="1000" type="V_WString" />
+        <FormulaField expression="EqualStrings('Hello','hello')" field="c92" size="1000" type="V_WString" />
+        <FormulaField expression="EqualStrings('Happy 10th birthday!', 'Happy 10th birthday')" field="c93" size="1000" type="V_WString" />
+        <FormulaField expression="EqualStrings('Hello','')" field="c94" size="1000" type="V_WString" />
+        <FormulaField expression="EqualStrings('Hello', Null())" field="c95" size="1000" type="V_WString" />
+        <FormulaField expression="EqualStrings(Null(), Null())" field="c96" size="1000" type="V_WString" />
+        <FormulaField expression='IsEmpty("")' field="c97" size="1000" type="V_WString" />
+        <FormulaField expression="IsEmpty(Null())" field="c98" size="1000" type="V_WString" />
+        <FormulaField expression='IsEmpty("John")' field="c99" size="1000" type="V_WString" />
+        <FormulaField expression='IsInteger("1")' field="c100" size="1000" type="V_WString" />
+        <FormulaField expression='IsInteger("1.23")' field="c101" size="1000" type="V_WString" />
+        <FormulaField expression='IsInteger("B")' field="c102" size="1000" type="V_WString" />
+        <FormulaField expression="IsLowerCase('nicole')" field="c103" size="1000" type="V_WString" />
+        <FormulaField expression="IsLowerCase('happy birthday!')" field="c104" size="1000" type="V_WString" />
+        <FormulaField expression="IsLowerCase('niCOLE')" field="c105" size="1000" type="V_WString" />
+        <FormulaField expression="IsLowerCase('2023')" field="c106" size="1000" type="V_WString" />
+        <FormulaField expression="IsLowerCase(Null())" field="c107" size="1000" type="V_WString" />
+        <FormulaField expression="IsLowerCase(' ')" field="c108" size="1000" type="V_WString" />
+        <FormulaField expression="IsUpperCase('NICOLE')" field="c109" size="1000" type="V_WString" />
+        <FormulaField expression="IsUpperCase('HAPPY BIRTHDAY!')" field="c110" size="1000" type="V_WString" />
+        <FormulaField expression="IsUpperCase('NicOLE')" field="c111" size="1000" type="V_WString" />
+        <FormulaField expression="IsUpperCase('2023')" field="c112" size="1000" type="V_WString" />
+        <FormulaField expression="IsNull(Null())" field="c113" size="1000" type="V_WString" />
+        <FormulaField expression="IsNumber(5)" field="c114" size="1000" type="V_WString" />
+        <FormulaField expression="IsString('a')" field="c115" size="1000" type="V_WString" />
+        <FormulaField expression="IsNumber('a')" field="c116" size="1000" type="V_WString" />
+        <FormulaField expression='BinToInt("101010101")' field="c117" size="1000" type="V_WString" />
+        <FormulaField expression='BinToInt("11111111111111111111111111111011")' field="c118" size="1000" type="V_WString" />
+        <FormulaField expression='BinToInt("-111")' field="c119" size="1000" type="V_WString" />
+        <FormulaField expression='BinToInt("+111")' field="c120" size="1000" type="V_WString" />
+        <FormulaField expression="CharFromInt(66)" field="c121" size="1000" type="V_WString" />
+        <FormulaField expression="CharFromInt(169)" field="c122" size="1000" type="V_WString" />
+        <FormulaField expression="CharFromInt(1071)" field="c123" size="1000" type="V_WString" />
+        <FormulaField expression="CharFromInt(127944)" field="c124" size="1000" type="V_WString" />
+        <FormulaField expression="CharFromInt(0)" field="c125" size="1000" type="V_WString" />
+        <FormulaField expression="CharFromInt(55300)" field="c126" size="1000" type="V_WString" />
+        <FormulaField expression='CharToInt("B")' field="c127" size="1000" type="V_WString" />
+        <FormulaField expression='CharToInt("©")' field="c128" size="1000" type="V_WString" />
+        <FormulaField expression='CharToInt("Я")' field="c129" size="1000" type="V_WString" />
+        <FormulaField expression='HexToNumber("7FFFFFFFFFFFFFFA")' field="c130" size="1000" type="V_WString" />
+        <FormulaField expression='HexToNumber("FFFFFFFFFFFFFFFA")' field="c131" size="1000" type="V_WString" />
+        <FormulaField expression='HexToNumber("FFFFFFFFFFFFFFFB")' field="c132" size="1000" type="V_WString" />
+        <FormulaField expression="IntToBin(5)" field="c133" size="1000" type="V_WString" />
+        <FormulaField expression="IntToHex(255)" field="c134" size="1000" type="V_WString" />
+        <FormulaField expression="TODEGREES(0)" field="c135" size="1000" type="V_WString" />
+        <FormulaField expression="TODEGREES(1)" field="c136" size="1000" type="V_WString" />
+        <FormulaField expression="TODEGREES(2.5)" field="c137" size="1000" type="V_WString" />
+        <FormulaField expression="TORADIANS(1)" field="c138" size="1000" type="V_WString" />
+        <FormulaField expression="TORADIANS(2.5)" field="c139" size="1000" type="V_WString" />
+        <FormulaField expression='ToNumber("878")' field="c140" size="1000" type="V_WString" />
+        <FormulaField expression='ToNumber("4.256411411E9")' field="c141" size="1000" type="V_WString" />
+        <FormulaField expression='ToNumber("Number", 1, 0)' field="c142" size="1000" type="V_WString" />
+        <FormulaField expression='ToNumber("Number", 1, 1)' field="c143" size="1000" type="V_WString" />
+        <FormulaField expression='ToNumber("123456,789", 1, 1, ",")' field="c144" size="1000" type="V_WString" />
+        <FormulaField expression='ToNumber("123.456,789", 1, 1, ",")' field="c145" size="1000" type="V_WString" />
+        <FormulaField expression='ToNumber("June 2022", 1)' field="c146" size="1000" type="V_WString" />
+        <FormulaField expression='ToNumber("2022 June", 1)' field="c147" size="1000" type="V_WString" />
+        <FormulaField expression='ToNumber("6/1/2022", 1)' field="c148" size="1000" type="V_WString" />
+        <FormulaField expression='ToNumber("2022 5:00:00", 1)' field="c149" size="1000" type="V_WString" />
+        <FormulaField expression="ToString(10, 0)" field="c150" size="1000" type="V_WString" />
+        <FormulaField expression="ToString(10.4, 2)" field="c151" size="1000" type="V_WString" />
+        <FormulaField expression="ToString(100.4, 2)" field="c152" size="1000" type="V_WString" />
+        <FormulaField expression="ToString(1000.4, 2, 1)" field="c153" size="1000" type="V_WString" />
+        <FormulaField expression='ToString(123456.789, 3, 1, ",")' field="c154" size="1000" type="V_WString" />
+        <FormulaField expression='ToString(123456.789, 3, 0, ",")' field="c155" size="1000" type="V_WString" />
+        <FormulaField expression='ToString(1234567.89, 2, ".", ",")' field="c156" size="1000" type="V_WString" />
+        <FormulaField expression='ToString(1234567.89, 2, " ", ",")' field="c157" size="1000" type="V_WString" />
+        <FormulaField expression="ToString(1234567.89, 2, &quot;'&quot;, &quot;,&quot;)" field="c158" size="1000" type="V_WString" />
+        <FormulaField expression='UnicodeNormalize("é", "NFC")' field="c159" size="1000" type="V_WString" />
+        <FormulaField expression='DateTimeAdd("2016-01-30", 1, "month")' field="c160" size="1000" type="V_WString" />
+        <FormulaField expression='DateTimeAdd("2016-03-30", -1, "month")' field="c161" size="1000" type="V_WString" />
+        <FormulaField expression='DateTimeAdd("2016-03-30 01:02:03.000000", 495, "microseconds")' field="c162" size="1000" type="V_WString" />
+        <FormulaField expression='DateTimeAdd("2016-01-01", 2, "yea")' field="c163" size="1000" type="V_WString" />
+        <FormulaField expression='DateTimeAdd("2016-01-01 10:00:00", 90, "min")' field="c164" size="1000" type="V_WString" />
+        <FormulaField expression='DateTimeDay("2017-03-24 11:43:23")' field="c165" size="1000" type="V_WString" />
+        <FormulaField expression='DateTimeDiff("2024-01-18", "2024-01-15", "days")' field="c166" size="1000" type="V_WString" />
+        <FormulaField expression='DateTimeDiff("2016-02-15 00:00:00", "2016-01-15 00:00:01", "Months")' field="c167" size="1000" type="V_WString" />
+        <FormulaField expression='DateTimeDiff("2012-02-29","2011-03-01","years")' field="c168" size="1000" type="V_WString" />
+        <FormulaField expression='DateTimeDiff("2016-02-14", "2016-01-15", "Months")' field="c169" size="1000" type="V_WString" />
+        <FormulaField expression='DateTimeDiff("2016-02-14 23:59:59", "2016-01-15 00:00:00", "Months")' field="c170" size="1000" type="V_WString" />
+        <FormulaField expression="DateTimeDiff('2017-02-28', '2016-02-29', 'Months')" field="c171" size="1000" type="V_WString" />
+        <FormulaField expression="DateTimeDiff('2017-02-28 00:59:59.28139502', '2017-02-28 00:59:59.12383125', 'msecs')" field="c172" size="1000" type="V_WString" />
+        <FormulaField expression="DateTimeDiff('2016-01-01 00:59:59', '2016-01-01 00:00:00', 'Hours')" field="c173" size="1000" type="V_WString" />
+        <FormulaField expression="DateTimeDiff('2016-01-01 23:59:59', '2016-01-01 00:00:00', 'Days')" field="c174" size="1000" type="V_WString" />
+        <FormulaField expression="DateTimeFormat('2008-04-22',&quot;%d-%m-%Y&quot;)" field="c175" size="1000" type="V_WString" />
+        <FormulaField expression="DateTimeFormat('2020-07-14',&quot;%A&quot;,&quot;Spanish&quot;)" field="c176" size="1000" type="V_WString" />
+        <FormulaField expression="DateTimeFormat('11:59:57.890994389','%H:%M:%S.%5')" field="c177" size="1000" type="V_WString" />
+        <FormulaField expression="DateTimeFormat('11:59:57.99','%H:%M:%S,%3')" field="c178" size="1000" type="V_WString" />
+        <FormulaField expression="DateTimeFormat('2024-03-10 01:00:00', '%b %d, %y %T %Z', '', 'ET')" field="c179" size="1000" type="V_WString" />
+        <FormulaField expression='DateTimeHour("2017-03-24 11:43:23")' field="c180" size="1000" type="V_WString" />
+        <FormulaField expression='DateTimeHour("2017-03-24")' field="c181" size="1000" type="V_WString" />
+        <FormulaField expression='DateTimeMinutes("2017-03-24 11:43:23")' field="c182" size="1000" type="V_WString" />
+        <FormulaField expression='DateTimeMonth("2017-03-24 11:43:23")' field="c183" size="1000" type="V_WString" />
+        <FormulaField expression='DateTimeMonth("11:43:23")' field="c184" size="1000" type="V_WString" />
+        <FormulaField expression='DateTimeParse("2016/28-03","%Y/%d-%m")' field="c185" size="1000" type="V_WString" />
+        <FormulaField expression="DateTimeParse('mardi 14 juillet 2020', '%A %d %B %Y', 'Français')" field="c186" size="1000" type="V_WString" />
+        <FormulaField expression="DateTimeParse('Oct 4, 22 11:59:57.99', '%b %d, %y %H:%M:%S.%3')" field="c187" size="1000" type="V_WString" />
+        <FormulaField expression="DateTimeParse('Oct 4, 22 11:59:57.99', '%b %d, %y %H:%M:%S,%3')" field="c188" size="1000" type="V_WString" />
+        <FormulaField expression='DateTimeParse("01.04.2025","%d.%m.%Y")' field="c189" size="1000" type="V_WString" />
+        <FormulaField expression='DateTimeParse("3/4/2025","%d/%m/%Y")' field="c190" size="1000" type="V_WString" />
+        <FormulaField expression='DateTimeParse("3-4-2025","%d/%m/%Y")' field="c191" size="1000" type="V_WString" />
+        <FormulaField expression='DateTimeParse("SEPT. 5 2024","%b %d %Y")' field="c192" size="1000" type="V_WString" />
+        <FormulaField expression='DateTimeQuarter("2023-01-03")' field="c193" size="1000" type="V_WString" />
+        <FormulaField expression='DateTimeQuarter("2023-05-03", 1)' field="c194" size="1000" type="V_WString" />
+        <FormulaField expression='DateTimeQuarter("2023-05-03", 7)' field="c195" size="1000" type="V_WString" />
+        <FormulaField expression='DateTimeQuarter("2023-05-03 12:04:55", 7)' field="c196" size="1000" type="V_WString" />
+        <FormulaField expression='DateTimeQuarter("2023-01-03", 13)' field="c197" size="1000" type="V_WString" />
+        <FormulaField expression='DateTimeQuarter("2023-01-03", 0)' field="c198" size="1000" type="V_WString" />
+        <FormulaField expression='DateTimeQuarter("12:00:55")' field="c199" size="1000" type="V_WString" />
+        <FormulaField expression="DateTimeSeconds('11:59:57.99')" field="c200" size="1000" type="V_WString" />
+        <FormulaField expression="DateTimeSeconds('11:59:57')" field="c201" size="1000" type="V_WString" />
+        <FormulaField expression='DateTimeTrim("2016-12-07 16:03:00","year")' field="c202" size="1000" type="V_WString" />
+        <FormulaField expression="DateTimeTrim('2016-12-07 11:59:57.99','msec')" field="c203" size="1000" type="V_WString" />
+        <FormulaField expression='DateTimeTrim("2016-12-07 16:03:00","lastofmonth")' field="c204" size="1000" type="V_WString" />
+        <FormulaField expression='DateTimeWeekNum("2023-01-03")' field="c205" size="1000" type="V_WString" />
+        <FormulaField expression='DateTimeWeekNum("2023-01-03", 0)' field="c206" size="1000" type="V_WString" />
+        <FormulaField expression='DateTimeWeekNum("2023-01-23", 4)' field="c207" size="1000" type="V_WString" />
+        <FormulaField expression='DateTimeWeekNum("2023-01-08", 6.8)' field="c208" size="1000" type="V_WString" />
+        <FormulaField expression='DateTimeWorkDays("2024-01-02", "2024-01-04", 1)' field="c209" size="1000" type="V_WString" />
+        <FormulaField expression='DateTimeWorkDays("2024-01-02", "2024-01-04", 4)' field="c210" size="1000" type="V_WString" />
+        <FormulaField expression='DateTimeWorkDays("2024-01-02", "2024-01-04", 3.8)' field="c211" size="1000" type="V_WString" />
+        <FormulaField expression='DateTimeWorkDays("2024-01-04", "2024-01-02", 1)' field="c212" size="1000" type="V_WString" />
+        <FormulaField expression='DateTimeYear("2017-03-24 11:43:23")' field="c213" size="1000" type="V_WString" />
+        <FormulaField expression="DateTimeToUTC('2024-08-15 09:00:00.123', 'America/New_York')" field="c214" size="1000" type="V_WString" />
+        <FormulaField expression="DateTimeToLocal('2024-08-15 09:00:00.123', 'America/New_York')" field="c215" size="1000" type="V_WString" />
+        <FormulaField expression="ToDate('2020-10-31')" field="c216" size="1000" type="V_WString" />
+        <FormulaField expression="ToDate(7000)" field="c217" size="1000" type="V_WString" />
+        <FormulaField expression="ToDate('2020-10-31 12:00:00')" field="c218" size="1000" type="V_WString" />
+        <FormulaField expression="ToDate(1.5)" field="c219" size="1000" type="V_WString" />
+        <FormulaField expression="ToDateTime('2020-10-31')" field="c220" size="1000" type="V_WString" />
+        <FormulaField expression="ToDateTime(7000.354167)" field="c221" size="1000" type="V_WString" />
+        <FormulaField expression="ToDateTime('2020-10-31 12:00:00')" field="c222" size="1000" type="V_WString" />
+        <FormulaField expression="ABS(32)" field="c223" size="1000" type="V_WString" />
+        <FormulaField expression="ABS(-32)" field="c224" size="1000" type="V_WString" />
+        <FormulaField expression="ACOS(0.5)" field="c225" size="1000" type="V_WString" />
+        <FormulaField expression="ASIN(0.5)" field="c226" size="1000" type="V_WString" />
+        <FormulaField expression="ATAN(0.8)" field="c227" size="1000" type="V_WString" />
+        <FormulaField expression="ATAN2(4, -3)" field="c228" size="1000" type="V_WString" />
+        <FormulaField expression="Average(20,30,55)" field="c229" size="1000" type="V_WString" />
+        <FormulaField expression="AVERAGENONNULL(Null(), 1, 1)" field="c230" size="1000" type="V_WString" />
+        <FormulaField expression="AVERAGENONNULL(Null(), 1, 2, 3)" field="c231" size="1000" type="V_WString" />
+        <FormulaField expression="AVERAGENONNULL(Null(), 1, 2, 2)" field="c232" size="1000" type="V_WString" />
+        <FormulaField expression="AVERAGENONNULL(Null(), Null(), Null())" field="c233" size="1000" type="V_WString" />
+        <FormulaField expression="CEIL(9.567)" field="c234" size="1000" type="V_WString" />
+        <FormulaField expression="CEIL(123.456, 10)" field="c235" size="1000" type="V_WString" />
+        <FormulaField expression="CEIL(-110, 100)" field="c236" size="1000" type="V_WString" />
+        <FormulaField expression="CEIL(123, Null())" field="c237" size="1000" type="V_WString" />
+        <FormulaField expression="CEIL(9.123, 0.01)" field="c238" size="1000" type="V_WString" />
+        <FormulaField expression="CEIL(7, 5)" field="c239" size="1000" type="V_WString" />
+        <FormulaField expression="COS(1)" field="c240" size="1000" type="V_WString" />
+        <FormulaField expression="COSH(1)" field="c241" size="1000" type="V_WString" />
+        <FormulaField expression="DISTANCE(42, -90, 43, -80)" field="c242" size="1000" type="V_WString" />
+        <FormulaField expression="FACTORIAL(0)" field="c243" size="1000" type="V_WString" />
+        <FormulaField expression="FACTORIAL(5)" field="c244" size="1000" type="V_WString" />
+        <FormulaField expression="FACTORIAL(8)" field="c245" size="1000" type="V_WString" />
+        <FormulaField expression="FLOOR(4.567)" field="c246" size="1000" type="V_WString" />
+        <FormulaField expression="FLOOR(4.567, 0.01)" field="c247" size="1000" type="V_WString" />
+        <FormulaField expression="FLOOR(-15.75, 0.1)" field="c248" size="1000" type="V_WString" />
+        <FormulaField expression="FLOOR(Null(), 10)" field="c249" size="1000" type="V_WString" />
+        <FormulaField expression="FLOOR(13, 5)" field="c250" size="1000" type="V_WString" />
+        <FormulaField expression="LOG(1)" field="c251" size="1000" type="V_WString" />
+        <FormulaField expression="LOG(14)" field="c252" size="1000" type="V_WString" />
+        <FormulaField expression="LOG10(14)" field="c253" size="1000" type="V_WString" />
+        <FormulaField expression="Median(5, 4, 3, 7, 6)" field="c254" size="1000" type="V_WString" />
+        <FormulaField expression="MOD(6,4)" field="c255" size="1000" type="V_WString" />
+        <FormulaField expression="MOD(6,-4)" field="c256" size="1000" type="V_WString" />
+        <FormulaField expression="MOD(-6,4)" field="c257" size="1000" type="V_WString" />
+        <FormulaField expression="MOD(-6,-4)" field="c258" size="1000" type="V_WString" />
+        <FormulaField expression="MOD(6,.4)" field="c259" size="1000" type="V_WString" />
+        <FormulaField expression="PI()" field="c260" size="1000" type="V_WString" />
+        <FormulaField expression="POW(2, 3)" field="c261" size="1000" type="V_WString" />
+        <FormulaField expression="Round(55.34, 2)" field="c262" size="1000" type="V_WString" />
+        <FormulaField expression="Round(39.88, 10)" field="c263" size="1000" type="V_WString" />
+        <FormulaField expression="Round(41.1, 10)" field="c264" size="1000" type="V_WString" />
+        <FormulaField expression="Round(1.25, 0.1)" field="c265" size="1000" type="V_WString" />
+        <FormulaField expression="Round(1.227, 0.01)" field="c266" size="1000" type="V_WString" />
+        <FormulaField expression="Round(-25, -10)" field="c267" size="1000" type="V_WString" />
+        <FormulaField expression="Round(-25, 10)" field="c268" size="1000" type="V_WString" />
+        <FormulaField expression="Round(-1.5, 1)" field="c269" size="1000" type="V_WString" />
+        <FormulaField expression="Round(15, 10)" field="c270" size="1000" type="V_WString" />
+        <FormulaField expression="Round(-15, 10)" field="c271" size="1000" type="V_WString" />
+        <FormulaField expression="Round(15, -10)" field="c272" size="1000" type="V_WString" />
+        <FormulaField expression="Round(-15, -10)" field="c273" size="1000" type="V_WString" />
+        <FormulaField expression="Round(720020.4999999999, 1)" field="c274" size="1000" type="V_WString" />
+        <FormulaField expression="Round(-26302.5, 1)" field="c275" size="1000" type="V_WString" />
+        <FormulaField expression="CEIL(1.1, 0.1)" field="c276" size="1000" type="V_WString" />
+        <FormulaField expression="FLOOR(0.3, 0.1)" field="c277" size="1000" type="V_WString" />
+        <FormulaField expression="SIN(90)" field="c278" size="1000" type="V_WString" />
+        <FormulaField expression="SQRT(100)" field="c279" size="1000" type="V_WString" />
+        <FormulaField expression="TAN(1)" field="c280" size="1000" type="V_WString" />
+        <FormulaField expression="TANH(90)" field="c281" size="1000" type="V_WString" />
+        <FormulaField expression="BinaryAnd(1,1)" field="c282" size="1000" type="V_WString" />
+        <FormulaField expression="BinaryAnd(1,0)" field="c283" size="1000" type="V_WString" />
+        <FormulaField expression="BinaryAnd(12,6)" field="c284" size="1000" type="V_WString" />
+        <FormulaField expression="BinaryAnd(12.99, 6.99)" field="c285" size="1000" type="V_WString" />
+        <FormulaField expression="BinaryAnd(-12, 6.99)" field="c286" size="1000" type="V_WString" />
+        <FormulaField expression="BinaryNot(6)" field="c287" size="1000" type="V_WString" />
+        <FormulaField expression="BinaryNot(2)" field="c288" size="1000" type="V_WString" />
+        <FormulaField expression="BinaryNot(-1)" field="c289" size="1000" type="V_WString" />
+        <FormulaField expression="BinaryNot(0)" field="c290" size="1000" type="V_WString" />
+        <FormulaField expression="BinaryOr(6,6)" field="c291" size="1000" type="V_WString" />
+        <FormulaField expression="BinaryOr(6,2)" field="c292" size="1000" type="V_WString" />
+        <FormulaField expression="BinaryOr(4,2)" field="c293" size="1000" type="V_WString" />
+        <FormulaField expression="BinaryOr(12,6)" field="c294" size="1000" type="V_WString" />
+        <FormulaField expression="BinaryXOr(6,6)" field="c295" size="1000" type="V_WString" />
+        <FormulaField expression="BinaryXOr(6,2)" field="c296" size="1000" type="V_WString" />
+        <FormulaField expression="BinaryXOr(6,12)" field="c297" size="1000" type="V_WString" />
+        <FormulaField expression="ShiftLeft(pow(2,62),1)" field="c298" size="1000" type="V_WString" />
+        <FormulaField expression="ShiftRight(1,1)" field="c299" size="1000" type="V_WString" />
+        <FormulaField expression="ShiftRight(-1,1)" field="c300" size="1000" type="V_WString" />
+        <FormulaField expression="BETWEEN(2, 2, 4)" field="c301" size="1000" type="V_WString" />
+        <FormulaField expression="BETWEEN(4.56, 4.4, 4.5)" field="c302" size="1000" type="V_WString" />
+        <FormulaField expression='BETWEEN("2022-10-31", "2021-01-01", "2021-12-31")' field="c303" size="1000" type="V_WString" />
+        <FormulaField expression='BETWEEN("cat", "CAT", "dog")' field="c304" size="1000" type="V_WString" />
+        <FormulaField expression="NOT BETWEEN(5, 1, 10)" field="c305" size="1000" type="V_WString" />
+        <FormulaField expression="Bound(6,1,5)" field="c306" size="1000" type="V_WString" />
+        <FormulaField expression="Bound(3,1,5)" field="c307" size="1000" type="V_WString" />
+        <FormulaField expression="Max(15, 180, 7, 13, 45, 2, 13)" field="c308" size="1000" type="V_WString" />
+        <FormulaField expression="MaxIDX(15,180,7,13,45,2,13)" field="c309" size="1000" type="V_WString" />
+        <FormulaField expression="Min(15, 180, 7, 13, 45, 2, 13)" field="c310" size="1000" type="V_WString" />
+        <FormulaField expression="MinIDX(15, 180, 7, 13, 45, 2, 13)" field="c311" size="1000" type="V_WString" />
+        <FormulaField expression='IF 1==1 THEN "Gold" ELSE "Other" ENDIF' field="c312" size="1000" type="V_WString" />
+        <FormulaField expression='IF 2==1 THEN "Gold" ELSEIF 2==2 THEN "Silver" ELSE "Other" ENDIF' field="c313" size="1000" type="V_WString" />
+        <FormulaField expression='IIF(1=1, "Send flyer", "Send documentation")' field="c314" size="1000" type="V_WString" />
+        <FormulaField expression='Switch("Silver", Null(), "Gold",1,"Silver",2,"Bronze", 3)' field="c315" size="1000" type="V_WString" />
+        <FormulaField expression='Switch("Other", Null(), "Gold",1,"Silver",2)' field="c316" size="1000" type="V_WString" />
+        <FormulaField expression='Coalesce(Null(), "oranges", "apples", "grapes")' field="c317" size="1000" type="V_WString" />
+        <FormulaField expression='Coalesce("1", "2", "3")' field="c318" size="1000" type="V_WString" />
+        <FormulaField expression="Coalesce(Null(), Null(), Null())" field="c319" size="1000" type="V_WString" />
+        <FormulaField expression='EscapeXMLMetacharacters("2&gt;1&amp;1&lt;2")' field="c320" size="1000" type="V_WString" />
+        <FormulaField expression='GetVal(1, "a", "b", "c")' field="c321" size="1000" type="V_WString" />
+        <FormulaField expression='Message(5, "Invalid time in DateTime", "False")' field="c322" size="1000" type="V_WString" />
+        <FormulaField expression="NULL()" field="c323" size="1000" type="V_WString" />
+        <FormulaField expression='Soundex("Lauren")' field="c324" size="1000" type="V_WString" />
+        <FormulaField expression='Soundex("Patrick")' field="c325" size="1000" type="V_WString" />
+        <FormulaField expression='Soundex_Digits("3825 Iris")' field="c326" size="1000" type="V_WString" />
+        <FormulaField expression='Soundex_Digits("55555 Main")' field="c327" size="1000" type="V_WString" />
+        <FormulaField expression='Soundex_Digits("14L Broadway")' field="c328" size="1000" type="V_WString" />
+        <FormulaField expression='Soundex_Digits("Commerce Street")' field="c329" size="1000" type="V_WString" />
+        <FormulaField expression='Soundex_Digits("L Street")' field="c330" size="1000" type="V_WString" />
+        <FormulaField expression="TOPNIDX(1, 6, 5, 7)" field="c331" size="1000" type="V_WString" />
+        <FormulaField expression="TOPNIDX(1, 4, 5, 7)" field="c332" size="1000" type="V_WString" />
+        <FormulaField expression="TOPNIDX(1, 9, 5, 7)" field="c333" size="1000" type="V_WString" />
+        <FormulaField expression="TOPNIDX(1, Null(), 5, 7)" field="c334" size="1000" type="V_WString" />
+        <FormulaField expression='UrlEncode("C:\temp\Alteryx URL Encode")' field="c335" size="1000" type="V_WString" />
+        <FormulaField expression='UrlEncodeUTF8("C:\temp\Alteryx URL Encode")' field="c336" size="1000" type="V_WString" />
+        <FormulaField expression='GetEnvironmentVariable("PATH")' field="c337" size="1000" type="V_WString" />
+        <FormulaField expression='FileAddPaths("C:\Temp", "Data\file.csv")' field="c338" size="1000" type="V_WString" />
+        <FormulaField expression='FileGetDir("C:\Temp\Data\file.csv")' field="c339" size="1000" type="V_WString" />
+        <FormulaField expression='FileGetDir("C:\Temp\Data")' field="c340" size="1000" type="V_WString" />
+        <FormulaField expression='FileGetExt("C:\Temp\Data\file.csv")' field="c341" size="1000" type="V_WString" />
+        <FormulaField expression='FileGetExt("C:\Temp\Data")' field="c342" size="1000" type="V_WString" />
+        <FormulaField expression='FileGetFileName("C:\Temp\Data\file.csv")' field="c343" size="1000" type="V_WString" />
+        <FormulaField expression='FileGetFileName("C:\Temp\Data")' field="c344" size="1000" type="V_WString" />
+        <FormulaField expression='FileExists("C:\Temp\Data\NoFile.csv")' field="c345" size="1000" type="V_WString" />
+        <FormulaField expression="FinancePMT(0.005, 360, -250000, 0, 0)" field="c346" size="1000" type="V_WString" />
+        <FormulaField expression="FinanceFV(0.06/12, 10, -200, -500, 1)" field="c347" size="1000" type="V_WString" />
+        <FormulaField expression="FinancePV(0.08/12, 12*20, 500, 0, 0)" field="c348" size="1000" type="V_WString" />
+        <FormulaField expression="FinanceNPER(0.12/12, -100, -1000, 10000, 1)" field="c349" size="1000" type="V_WString" />
+        <FormulaField expression="FinanceRate(4*12, -200, 8000, 0, 0)" field="c350" size="1000" type="V_WString" />
+        <FormulaField expression="FinanceNPV(0.1, -10000, 3000, 4200, 6800)" field="c351" size="1000" type="V_WString" />
+        <FormulaField expression="FinanceIRR(-70000, 12000, 15000, 18000, 21000, 26000)" field="c352" size="1000" type="V_WString" />
+        <FormulaField expression="FinanceMIRR(0.1, 0.12, -120000, 39000, 30000, 21000, 37000, 46000)" field="c353" size="1000" type="V_WString" />
+        <FormulaField expression="FinanceXNPV(0.09, -10000, '2008-01-01', 2750, '2008-03-01', 4250, '2008-10-30', 3250, '2009-02-15', 2750, '2009-04-01')" field="c354" size="1000" type="V_WString" />
+        <FormulaField expression="FinanceXIRR(-10000, '2008-01-01', 2750, '2008-03-01', 4250, '2008-10-30', 3250, '2009-02-15', 2750, '2009-04-01')" field="c355" size="1000" type="V_WString" />
+        <FormulaField expression="FinanceFVSchedule(1, 0.09, 0.11, 0.1)" field="c356" size="1000" type="V_WString" />
+        <FormulaField expression="FinanceCAGR(100, 200, 5)" field="c357" size="1000" type="V_WString" />
+        <FormulaField expression="FinanceEffectiveRate(0.0525, 4)" field="c358" size="1000" type="V_WString" />
+        <FormulaField expression="FinanceNominalRate(0.053543, 4)" field="c359" size="1000" type="V_WString" />
+      </FormulaFields></Configuration></Properties>
+      <EngineSettings EngineDll="AlteryxBasePluginsEngine.dll" EngineDllEntryPoint="AlteryxFormula" />
+    </Node>
+    <Node ToolID="3">
+      <GuiSettings Plugin="AlteryxBasePluginsGui.DbFileOutput.DbFileOutput"><Position x="294" y="90" /></GuiSettings>
+      <Properties><Configuration><File FileFormat="0">.\functions_truth.csv</File>
+        <FormatSpecificOptions><Delimeter>,</Delimeter><ForceQuotes>True</ForceQuotes><HeaderRow>True</HeaderRow>
+        <CodePage>65001</CodePage><LineEndStyle>CRLF</LineEndStyle></FormatSpecificOptions></Configuration></Properties>
+      <EngineSettings EngineDll="AlteryxBasePluginsEngine.dll" EngineDllEntryPoint="AlteryxDbFileOutput" />
+    </Node>
+  </Nodes>
+  <Connections>
+    <Connection><Origin ToolID="1" Connection="Output" /><Destination ToolID="2" Connection="Input" /></Connection>
+    <Connection><Origin ToolID="2" Connection="Output" /><Destination ToolID="3" Connection="Input" /></Connection>
+  </Connections>
+  <Properties><Memory default="True" /><RunWithE2 value="True" /><GlobalRecordLimit value="0" /><TempFiles default="True" />
+    <Annotation on="True" includeToolName="False" /><ConvErrorLimit value="10" /><ConvErrorLimit_Stop value="False" />
+    <CancelOnError value="False" /><DisableBrowse value="False" /><DisableAllOutput value="False" />
+    <MetaInfo><NameIsFileName value="True" /><Name>functions_truth</Name>
+      <Description>Velocity parity: evaluates every formula-function test case in Alteryx. Run once.</Description>
+    </MetaInfo></Properties>
+</AlteryxDocument>

@@ -111,7 +111,7 @@ export function DynamicInputFiles({ nodeId }: { nodeId: string }) {
         <div className="v-src-err"><Icon name="CircleAlert" size={12} /> {error}</div>
       )}
       <input ref={filesRef} type="file" multiple style={{ display: 'none' }} onChange={add}
-        accept=".csv,.tsv,.txt,.tab,.psv,.json,.ndjson,.xlsx,.xls,.xlsb,.xlsm,.ods,.parquet" />
+        accept=".csv,.tsv,.txt,.tab,.psv,.json,.ndjson,.xlsx,.xls,.xlsb,.xlsm,.ods,.parquet,.yxdb" />
       <input ref={folderRef} type="file" multiple style={{ display: 'none' }} onChange={add}
         {...({ webkitdirectory: '', directory: '' } as Record<string, string>)} />
     </div>

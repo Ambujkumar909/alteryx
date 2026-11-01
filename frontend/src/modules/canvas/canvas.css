@@ -427,3 +427,22 @@
 .v-node-comment.panel.sel {
   outline: 2px solid var(--v-brand);
 }
+/* Container caption controls: enable checkbox + collapse chevron (Designer). */
+.v-node-container-cap {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.v-node-container-cap input {
+  margin: 0;
+  cursor: pointer;
+}
+.v-node-container-fold {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  padding: 0;
+  cursor: pointer;
+  display: inline-flex;
+}

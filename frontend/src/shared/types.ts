@@ -148,11 +148,27 @@ export interface WorkflowEdge {
   targetAnchor: string;
 }
 
+/* Designer's Workflow Configuration (Runtime, Constants, Meta Info). */
+export interface WorkflowConstant {
+  name: string; // "User.Region"
+  value: string;
+  numeric?: boolean;
+}
+export interface WorkflowSettings {
+  recordLimit?: number;
+  disableBrowse?: boolean;
+  disableOutput?: boolean;
+  cancelOnError?: boolean;
+  constants?: WorkflowConstant[];
+  meta?: { description?: string; author?: string; company?: string; copyright?: string };
+}
+
 export interface Workflow {
   id: string;
   name: string;
   nodes: WorkflowNode[];
   edges: WorkflowEdge[];
+  settings?: WorkflowSettings;
 }
 
 /* --- Runtime telemetry per node --- */

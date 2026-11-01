@@ -20,6 +20,7 @@ from typing import Any
 TOOL_MAP: dict[str, str] = {
     "DbFileInput": "velocity.input",
     "DbFileOutput": "velocity.output",
+    "TextInput": "velocity.textinput",
     "AlteryxSelect": "velocity.select",
     "Filter": "velocity.filter",
     "Formula": "velocity.formula",
@@ -1152,7 +1153,36 @@ def convert(xml_bytes: bytes | str, macros: "dict[str, bytes] | None" = None) ->
     _space_layout(nodes)
 
     return {"nodes": nodes, "edges": edges, "issues": issues,
-            "unresolvedInputs": unresolved, "placeholders": placeholders}
+            "unresolvedInputs": unresolved, "placeholders": placeholders,
+            "settings": _workflow_settings(root.find("Properties"))}
+
+
+def _workflow_settings(p: "ET.Element | None") -> dict:
+    """Designer's Workflow Configuration (Runtime + Constants + Meta Info)."""
+    if p is None:
+        return {}
+
+    def val(tag: str) -> str:
+        el = p.find(tag)
+        return (el.get("value") or "") if el is not None else ""
+    consts = []
+    for c in p.findall("Constants/Constant"):
+        ns, name = _txt(c.find("Namespace")), _txt(c.find("Name"))
+        if ns.lower() != "user" or not name:
+            continue  # Engine.* are built in; Question.* belong to app interfaces
+        num = c.find("IsNumeric")
+        consts.append({"name": f"User.{name}", "value": "".join(c.find("Value").itertext()) if c.find("Value") is not None else "",
+                       "numeric": num is not None and (num.get("value") or "").lower() == "true"})
+    meta = p.find("MetaInfo")
+    return {
+        "recordLimit": int(val("GlobalRecordLimit") or 0),
+        "disableBrowse": val("DisableBrowse").lower() == "true",
+        "disableOutput": val("DisableAllOutput").lower() == "true",
+        "cancelOnError": val("CancelOnError").lower() == "true",
+        "constants": consts,
+        "meta": {k.lower(): _txt(meta.find(k)) for k in ("Description", "Author", "Company", "Copyright")}
+        if meta is not None else {},
+    }
 
 
 # Velocity draws a tool as a 176x69 card while Alteryx paints a ~30px icon, so
@@ -1265,6 +1295,19 @@ def _promote_file_macros(nodes: list, edges: list, unresolved: list,
             for oid in [did] + between:
                 by_id[oid].setdefault("config", {})["disabled"] = True
 
+def _cfg_textinput(c: ET.Element) -> str:
+    """Alteryx Text Input <Fields>/<Data><r><c> grid -> the inline CSV Velocity stores."""
+    import csv
+    import io
+    names = [f.get("name", "") for f in c.findall("Fields/Field")]
+    rows = [["".join(cell.itertext()) for cell in r.findall("c")] for r in c.findall("Data/r")]
+    buf = io.StringIO()
+    w = csv.writer(buf, lineterminator="\n")
+    w.writerow(names)
+    w.writerows(rows)
+    return buf.getvalue()
+
+
 def _build_config(tool: str, short: str, plugin: str, c: ET.Element, nid: str,
                   issues: list[str], unresolved: list[dict],
                   pos: "ET.Element | None" = None) -> tuple[dict, str]:
@@ -1283,13 +1326,15 @@ def _build_config(tool: str, short: str, plugin: str, c: ET.Element, nid: str,
             # The browser cannot write to the author's C:\ — the output is a download
             # named after the file Designer wrote; the original path is kept for the panel.
             cfg = {"path": path.rstrip("\\/").split("\\")[-1].split("/")[-1],
-                   "format": "xlsx" if ".xls" in path.lower() else "csv"}
+                   "format": "xlsx" if ".xls" in path.lower() else "yxdb" if path.lower().endswith(".yxdb") else "csv"}
             if sheet.strip("`$ "):
                 cfg["sheet"] = sheet.strip("`$ ")
             if path:
                 cfg["originalPath"] = full
                 cfg["importNotes"] = [f"Designer wrote this file to {path!r}. Velocity downloads it in "
                                       f"the browser as {cfg['path']!r}."]
+        elif tool == "velocity.textinput":
+            cfg = {"csv": _cfg_textinput(c)}
         elif tool == "velocity.select":
             cfg = _cfg_select(c)
         elif tool == "velocity.filter":

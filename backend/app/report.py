@@ -369,6 +369,10 @@ def _eval_bool(sql_expr: str, cols: list, rows: list) -> list:
     try:
         tbl = pa.table({c: pa.array([r.get(c) for r in rows]) for c in cols})
         con = duckdb.connect()
+        from .ayx_functions import register
+        from .udfs import register_udfs
+        register_udfs(con)
+        register(con)
         con.register("_r", tbl)
         got = con.execute(f"SELECT COALESCE(({sql_expr}), FALSE) FROM _r").fetchall()
         con.close()

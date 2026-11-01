@@ -23,6 +23,18 @@ python backend/tests/verify_all_stages.py # EVERY stage of 1 Click Performa, 1,0
 python backend/tests/verify_performa_all_tools.py # EVERY enabled tool of Performa, per-node chain of custody
 python backend/tests/verify_degrowth_email.py     # EVERY enabled tool of Degrowth + email on seed data
 python backend/tests/test_security.py             # 307 cases — auth, RBAC, RLS, sessions, audit
+python backend/tests/test_yxdb_engine.py          #   5 cases — .yxdb upload + export, read back by Alteryx
+```
+
+Local (no engine; needs `pip install duckdb tzdata`, run from the repo root):
+
+```bash
+python backend/tests/test_functions.py        # 360 formula-function cases — every Alteryx help-page example
+python backend/tests/test_functions.py --make-truth  # writes alteryx_truth/functions_truth.yxmd: run it
+                                              # once in Designer, then test_functions also checks
+                                              # every case against REAL Alteryx output
+python backend/tests/test_workflow_config.py  #   8 cases — constants, record limit, disable Browse/Output
+python backend/tests/test_yxdb.py             # .yxdb read + write vs Alteryx's own PyYXDBReader (needs Designer)
 ```
 
 ## Security (user management + audit)

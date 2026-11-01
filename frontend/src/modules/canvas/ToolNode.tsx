@@ -46,6 +46,8 @@ export const ToolNode = memo(function ToolNode({ id, selected }: NodeProps) {
   const node = useStore((s) => s.workflow.nodes.find((n) => n.id === id));
   const tel = useStore((s) => s.telemetry[id]);
   const setPreview = useStore((s) => s.setPreview);
+  const updateConfig = useStore((s) => s.updateConfig);
+  const setDisabled = useStore((s) => s.setDisabled);
   if (!node) return null;
   // NEVER return null for an unknown toolId: a null node mounts 0×0 with no
   // handles and React Flow silently drops every edge touching it — one missing
@@ -91,7 +93,8 @@ export const ToolNode = memo(function ToolNode({ id, selected }: NodeProps) {
   // of the group it was supposed to surround.
   if (tool.toolId === 'velocity.container') {
     const w = Number(node.config.width) || 320;
-    const h = Number(node.config.height) || 180;
+    const folded = Boolean(node.config.folded);
+    const h = folded ? 30 : Number(node.config.height) || 180;
     const off = node.config.disabled ? ' off' : '';
     return (
       <div
@@ -104,8 +107,22 @@ export const ToolNode = memo(function ToolNode({ id, selected }: NodeProps) {
         }}
       >
         <span className="v-node-container-cap">
+          <input
+            type="checkbox"
+            className="nodrag"
+            title={node.config.disabled ? 'Enable container' : 'Disable container'}
+            checked={!node.config.disabled}
+            onChange={(e) => setDisabled(id, !e.target.checked)}
+          />
           {String(node.config.label ?? '') || 'Container'}
           {node.config.disabled ? <em> · disabled</em> : null}
+          <button
+            className="nodrag v-node-container-fold"
+            title={folded ? 'Expand container' : 'Collapse container'}
+            onClick={() => updateConfig(id, { folded: !folded })}
+          >
+            <Icon name={folded ? 'ChevronDown' : 'ChevronUp'} size={12} />
+          </button>
         </span>
       </div>
     );

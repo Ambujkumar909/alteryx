@@ -10,7 +10,7 @@ import sys, os, json
 import xml.etree.ElementTree as _ET
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
-from harness import upload_csv, WF, Suite, _post_json
+from harness import API, upload_csv, WF, Suite, _post_json
 from harness import auth_headers  # noqa: E402
 from app import yxmd, report
 
@@ -206,7 +206,7 @@ def pdf_pages(cfg):
     body = json.dumps({'workflow': w.json(), 'nodeId': r, 'title': 'T',
                        'groupBy': '', 'format': 'pdf'}).encode()
     import urllib.request, fitz
-    req = urllib.request.Request('http://localhost:8000/api/render', data=body,
+    req = urllib.request.Request(API + '/api/render', data=body,
                                  headers={'Content-Type': 'application/json', **auth_headers()})
     with urllib.request.urlopen(req, timeout=180) as resp:
         d = fitz.open(stream=resp.read(), filetype='pdf')
@@ -236,7 +236,7 @@ def furniture(render_cfg, text_cfg=None):
     body = json.dumps({'workflow': w.json(), 'nodeId': r, 'title': 'T',
                        'groupBy': '', 'format': 'pdf'}).encode()
     import urllib.request, fitz
-    req = urllib.request.Request('http://localhost:8000/api/render', data=body,
+    req = urllib.request.Request(API + '/api/render', data=body,
                                  headers={'Content-Type': 'application/json', **auth_headers()})
     with urllib.request.urlopen(req, timeout=180) as resp:
         return fitz.open(stream=resp.read(), filetype='pdf')
@@ -309,7 +309,7 @@ def _span_width(family):
     body = json.dumps({'workflow': w.json(), 'nodeId': r, 'title': 'T',
                        'groupBy': '', 'format': 'pdf'}).encode()
     import urllib.request, fitz
-    req = urllib.request.Request('http://localhost:8000/api/render', data=body,
+    req = urllib.request.Request(API + '/api/render', data=body,
                                  headers={'Content-Type': 'application/json', **auth_headers()})
     with urllib.request.urlopen(req, timeout=180) as resp:
         d = fitz.open(stream=resp.read(), filetype='pdf')
@@ -337,7 +337,7 @@ def _bold_faces():
     body = json.dumps({'workflow': w.json(), 'nodeId': r, 'title': 'T',
                        'groupBy': '', 'format': 'pdf'}).encode()
     import urllib.request, fitz
-    req = urllib.request.Request('http://localhost:8000/api/render', data=body,
+    req = urllib.request.Request(API + '/api/render', data=body,
                                  headers={'Content-Type': 'application/json', **auth_headers()})
     with urllib.request.urlopen(req, timeout=180) as resp:
         d = fitz.open(stream=resp.read(), filetype='pdf')
@@ -445,7 +445,7 @@ def _sectioned():
     body = json.dumps({'workflow': w.json(), 'nodeId': r, 'title': 'T',
                        'groupBy': '', 'format': 'pdf'}).encode()
     import urllib.request, fitz
-    req = urllib.request.Request('http://localhost:8000/api/render', data=body,
+    req = urllib.request.Request(API + '/api/render', data=body,
                                  headers={'Content-Type': 'application/json', **auth_headers()})
     with urllib.request.urlopen(req, timeout=180) as resp:
         return fitz.open(stream=resp.read(), filetype='pdf')

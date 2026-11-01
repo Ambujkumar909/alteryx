@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react';
+import { WorkflowConfig } from './WorkflowConfig';
 import { Icon } from '../../shared/ui/Icon';
 import { useStore } from '../../shared/store';
 import { getTool, categoryColorVar, CATEGORIES } from '../../shared/registry';
 import { previewTable } from '../../shared/engine';
-import { exportTable } from '../../shared/download';
-import { runWorkflow } from '../../shared/api';
+import { downloadBlob, exportTable } from '../../shared/download';
+import { exportFile, runWorkflow } from '../../shared/api';
 import type { ConfigField, Schema } from '../../shared/types';
 import { ExpressionEditor } from './ExpressionEditor';
 import { AggListEditor } from './AggListEditor';
@@ -66,22 +67,7 @@ export function ConfigPanel() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [node?.id, wfSig, ensureSchema]);
 
-  if (!node) {
-    return (
-      <aside className="v-config">
-        <div className="v-config-head">
-          <span className="v-config-eyebrow">Configuration</span>
-          <button className="v-btn icon ghost" onClick={toggleConfig} title="Hide panel">
-            <Icon name="PanelRightClose" size={15} />
-          </button>
-        </div>
-        <div className="v-config-none">
-          <Icon name="MousePointerClick" size={26} />
-          <p>Select a tool on the canvas to configure it.</p>
-        </div>
-      </aside>
-    );
-  }
+  if (!node) return <WorkflowConfig onHide={toggleConfig} />;
 
   const tool = getTool(node.toolId)!;
   const color = `var(${categoryColorVar(tool.category)})`;
@@ -208,7 +194,15 @@ export function ConfigPanel() {
               const path = String(node.config.path ?? 'output');
               const format = String(node.config.format ?? 'csv');
               const cap = Number(node.config.maxRecords) || 1_000_000;
-              if (backendReady) {
+              if (backendReady && (format === 'yxdb' || format === 'parquet')) {
+                try {
+                  const blob = await exportFile(workflow, node.id, format, path);
+                  const base = (path.split(/[\\/]/).pop() || 'output').replace(/\.[^.]+$/, '') || 'output';
+                  downloadBlob(`${base}.${format}`, blob);
+                } catch {
+                  /* ignore */
+                }
+              } else if (backendReady) {
                 try {
                   const res = await runWorkflow(workflow, node.id, 'output', 0, cap);
                   if (res.schema.length) exportTable({ schema: res.schema, rows: res.rows }, path, format);

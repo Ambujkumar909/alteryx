@@ -383,6 +383,17 @@ export async function renderReport(
   return res.json();
 }
 
+/** Output tool formats only the engine can write (.yxdb, real Parquet). */
+export async function exportFile(workflow: unknown, nodeId: string, format: 'yxdb' | 'parquet', name: string): Promise<Blob> {
+  const res = await fetch(`${BASE}/api/export/file`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ workflow, nodeId, format, name }),
+  });
+  if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail ?? `Export failed (${res.status})`);
+  return res.blob();
+}
+
 /** Binary render download: 'zip' (grouped HTML), or 'pdf' (single PDF; grouped -> zip of PDFs). */
 export async function renderReportBinary(workflow: unknown, nodeId: string, title: string, format: 'zip' | 'pdf'): Promise<Blob> {
   const res = await fetch(`${BASE}/api/render`, {
@@ -548,6 +559,7 @@ export interface YxmdImport {
   issues: string[];
   placeholders: YxmdIssue[];
   unresolvedInputs: YxmdUnresolved[];
+  settings?: import('./types').WorkflowSettings;
 }
 
 /**

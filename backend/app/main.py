@@ -24,10 +24,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from . import engine as engine_mod
-from .engine import compile_workflow, CompileError, mg_names, safe_ident
+from .engine import apply_settings, compile_workflow, CompileError, mg_names, safe_ident
 from .vel import vel_to_sql
 from .vel import VelError
 from .udfs import register_udfs
+from . import ayx_functions
 from . import connectors
 from . import bundles
 
@@ -175,6 +176,7 @@ def con() -> duckdb.DuckDBPyConnection:
     c.execute(f"PRAGMA temp_directory='{(DATA_DIR / 'tmp').as_posix()}'")
     c.execute("PRAGMA max_temp_directory_size='50GB'")
     register_udfs(c)  # xml_to_json, json_flatten, title_case
+    ayx_functions.register(c)  # Alteryx formula functions (ayx_*)
     return c
 
 
@@ -901,9 +903,14 @@ def ingest_tabular(
     first_row_header=None / start_line=1 -> auto-detect everything (default).
     Otherwise, honor the explicit header flag and start line for delimited text.
     """
+    ext = src_path.suffix.lower()
+    if ext == ".yxdb":  # Alteryx Database File — Alteryx types map to native Parquet types
+        import pyarrow.parquet as pq
+        from . import yxdb
+        pq.write_table(yxdb.to_arrow(str(src_path)), str(parquet_path))
+        return
     c = con()
     p = src_path.as_posix()
-    ext = src_path.suffix.lower()
     proj = "*"
     if ext in (".parquet", ".pq"):
         reader = f"read_parquet('{p}')"
@@ -1865,6 +1872,47 @@ def _expand_batch_macros(c: duckdb.DuckDBPyConnection, workflow: dict) -> dict:
     return _macros.expand_batches(workflow, values)
 
 
+class ExportFileRequest(BaseModel):
+    workflow: dict
+    nodeId: str
+    format: str = "yxdb"           # yxdb | parquet
+    name: str = "output"
+
+
+@app.post("/api/export/file")
+def export_file(req: ExportFileRequest, request: Request):
+    """Output tool formats the browser cannot write: Alteryx .yxdb and real Parquet."""
+    from fastapi.responses import FileResponse
+    from . import yxdb
+    security.assert_workflow_access(req.workflow, _user(request))
+    fmt = req.format.lower().lstrip(".")
+    if fmt not in ("yxdb", "parquet"):
+        raise HTTPException(400, f"Unsupported export format: {req.format}")
+    c = con()
+    try:
+        register_views(c, _wf_ids(req.workflow))
+        wf = _expand_batch_macros(c, req.workflow)
+        register_makegroups(c, wf)
+        register_indb(c, wf, req.nodeId)
+        register_predictive(c, wf, req.nodeId)
+        sql = compile_workflow(wf, req.nodeId, "output", lambda s: view_name(s.replace("upload:", "")),
+                               probe=_make_probe(c))
+        base = re.sub(r"[^\w.\- ]", "_", req.name.rsplit("\\", 1)[-1].rsplit("/", 1)[-1]).rsplit(".", 1)[0] or "output"
+        out = UPLOAD_DIR / f"export_{uuid.uuid4().hex[:8]}.{fmt}"
+        if fmt == "parquet":
+            c.execute(f"COPY ({sql}) TO '{out.as_posix()}' (FORMAT PARQUET)")
+        else:
+            yxdb.write_arrow(str(out), c.execute(sql).arrow())
+    except (CompileError, VelError) as e:
+        raise HTTPException(400, str(e)) from e
+    finally:
+        c.close()
+    security.audit("workflow.export", _user(request), {"node": req.nodeId, "format": fmt}, request)
+    from starlette.background import BackgroundTask
+    return FileResponse(out, filename=f"{base}.{fmt}", media_type="application/octet-stream",
+                        background=BackgroundTask(out.unlink, missing_ok=True))
+
+
 @app.post("/api/run")
 def run(req: RunRequest, request: Request) -> dict[str, Any]:
     security.assert_workflow_access(req.workflow, _user(request))
@@ -1980,7 +2028,8 @@ def run_graph(req: RunGraphRequest, request: Request):
     def gen():
         c = con()
         try:
-            wf0 = req.workflow
+            wf0 = apply_settings(req.workflow)  # Workflow Configuration: limits, disables, %constants%
+            cancel_on_error = bool((wf0.get("settings") or {}).get("cancelOnError"))
             register_views(c, _wf_ids(wf0))
             wf2 = _expand_batch_macros(c, wf0)
             register_makegroups(c, wf2)
@@ -2050,6 +2099,10 @@ def run_graph(req: RunGraphRequest, request: Request):
                 if nid in dead:
                     yield json.dumps({"nodeId": nid, "status": "skipped",
                                       "reason": "upstream error"}) + "\n"
+                    continue
+                if cancel_on_error and _nerr[0]:
+                    yield json.dumps({"nodeId": nid, "status": "skipped",
+                                      "reason": "run cancelled on error (Workflow Configuration)"}) + "\n"
                     continue
                 yield json.dumps({"nodeId": nid, "status": "start"}) + "\n"
                 t0 = time.perf_counter()

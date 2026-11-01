@@ -13,6 +13,7 @@ import type {
   Workflow,
   WorkflowEdge,
   WorkflowNode,
+  WorkflowSettings,
 } from './types';
 import { getTool } from './registry';
 import { runNode, topoSort, previewTable, incomingSchema } from './engine';
@@ -78,6 +79,8 @@ interface StoreState {
   updateConfig: (id: string, patch: Record<string, unknown>) => void;
   setDisabled: (id: string, disabled: boolean) => void;
   renameNode: (id: string, label: string) => void;
+  updateSettings: (patch: Partial<WorkflowSettings>) => void;
+  renameWorkflow: (name: string) => void;
   addEdge: (e: Omit<WorkflowEdge, 'id'>) => void;
   removeEdge: (id: string) => void;
   selectNode: (id: string | null) => void;
@@ -113,6 +116,18 @@ const idleTel = (): NodeTelemetry => ({
   memMB: 0,
   spills: 0,
 });
+
+/** Tools framed by a Tool Container (by position, as Designer draws them). */
+export function containedIds(host: WorkflowNode, nodes: WorkflowNode[]): string[] {
+  if (host.toolId !== 'velocity.container') return [];
+  const x0 = host.x;
+  const y0 = host.y;
+  const x1 = x0 + (Number(host.config.width) || 320);
+  const y1 = y0 + (Number(host.config.height) || 180);
+  return nodes
+    .filter((n) => n.id !== host.id && n.toolId !== 'velocity.container' && n.x >= x0 && n.x <= x1 && n.y >= y0 && n.y <= y1)
+    .map((n) => n.id);
+}
 
 const emptyWorkflow = (): Workflow => ({ id: nanoid(8), name: 'New Workflow', nodes: [], edges: [] });
 
@@ -186,17 +201,7 @@ export const useStore = create<StoreState>((set, get) => ({
       const host = s.workflow.nodes.find((n) => n.id === id);
       if (!host) return {};
       // Enabling/disabling a container carries every tool framed inside it.
-      const ids = new Set<string>([id]);
-      if (host.toolId === 'velocity.container') {
-        const x0 = host.x;
-        const y0 = host.y;
-        const x1 = x0 + (Number(host.config.width) || 320);
-        const y1 = y0 + (Number(host.config.height) || 180);
-        for (const n of s.workflow.nodes) {
-          if (n.id === id || n.toolId === 'velocity.container') continue;
-          if (n.x >= x0 && n.x <= x1 && n.y >= y0 && n.y <= y1) ids.add(n.id);
-        }
-      }
+      const ids = new Set<string>([id, ...containedIds(host, s.workflow.nodes)]);
       return {
         workflow: {
           ...s.workflow,
@@ -206,6 +211,10 @@ export const useStore = create<StoreState>((set, get) => ({
         },
       };
     }),
+
+  updateSettings: (patch) =>
+    set((s) => ({ workflow: { ...s.workflow, settings: { ...s.workflow.settings, ...patch } } })),
+  renameWorkflow: (name) => set((s) => ({ workflow: { ...s.workflow, name } })),
 
   renameNode: (id, label) =>
     set((s) => ({
@@ -243,15 +252,13 @@ export const useStore = create<StoreState>((set, get) => ({
 
   run: async () => {
     // One streamed engine run for the whole graph (disabled tools skipped,
-    // downstream-of-error skipped, each node materialised once). Text Input
-    // keeps its rows in the page, so those workflows use the client engine.
-    const clientOnly = get().workflow.nodes.some((n) => n.toolId === 'velocity.textinput');
-    if (get().backendReady && !clientOnly) await runGraphBackend(get, set, null);
+    // downstream-of-error skipped, each node materialised once). Text Input rows
+    // travel in the node config, so every workflow runs on the engine.
+    if (get().backendReady) await runGraphBackend(get, set, null);
     else await executeGraph(get, set, null);
   },
   runToNode: async (id) => {
-    const clientOnly = get().workflow.nodes.some((n) => n.toolId === 'velocity.textinput');
-    if (get().backendReady && !clientOnly) await runGraphBackend(get, set, id);
+    if (get().backendReady) await runGraphBackend(get, set, id);
     else await executeGraph(get, set, id);
   },
 
@@ -327,7 +334,13 @@ export const useStore = create<StoreState>((set, get) => ({
 
   loadWorkflow: (wf) =>
     set({
-      workflow: { id: wf.id || nanoid(8), name: wf.name || 'Imported Workflow', nodes: wf.nodes ?? [], edges: wf.edges ?? [] },
+      workflow: {
+        id: wf.id || nanoid(8),
+        name: wf.name || 'Imported Workflow',
+        nodes: wf.nodes ?? [],
+        edges: wf.edges ?? [],
+        ...(wf.settings ? { settings: wf.settings } : {}),
+      },
       selectedNodeId: null,
       telemetry: {},
       outputs: {},
@@ -467,11 +480,9 @@ async function executeGraph(
   const wf = state.workflow;
 
   // The DuckDB engine is the PRODUCT engine — the one the parity suites verify.
-  // The in-browser fallback only exists for offline demos and client-only tools
-  // (Text Input holds its rows in the page). Everything else runs engine-side:
-  // imported workflows bind engine datasets the browser has no rows for.
-  const clientOnly = wf.nodes.some((n) => n.toolId === 'velocity.textinput');
-  if (!clientOnly && wf.nodes.length > 0 && (await apiAvailable())) {
+  // The in-browser fallback only exists for offline demos: imported workflows
+  // bind engine datasets the browser has no rows for.
+  if (wf.nodes.length > 0 && (await apiAvailable())) {
     await runGraphBackend(get, set, target);
     return;
   }

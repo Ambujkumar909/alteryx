@@ -9,6 +9,8 @@ import { previewTable } from '../shared/engine';
 import type { Workflow } from '../shared/types';
 import { importYxmd, type YxmdImport } from '../shared/api';
 import { ImportAlteryx } from './ImportAlteryx';
+import { useFind } from './FindReplace';
+import { undo, redo, copyNodes, cutNodes, paste } from '../shared/history';
 
 interface MenuItem {
   label?: string;
@@ -44,7 +46,7 @@ export function MenuBar() {
   const toggleBottom = useStore((x) => x.toggleBottom);
   const setPalette = useStore((x) => x.setPalette);
   const toggleTheme = useTheme((x) => x.toggle);
-  const { fitView, zoomIn, zoomOut, setViewport, setNodes } = useReactFlow();
+  const { fitView, zoomIn, zoomOut, setViewport, setNodes, getNodes } = useReactFlow();
 
   useEffect(() => {
     if (!open) return;
@@ -111,7 +113,7 @@ export function MenuBar() {
     downloadText(`${(wf.name || 'workflow').replace(/\s+/g, '-').toLowerCase()}.json`, JSON.stringify(wf, null, 2), 'application/json');
   };
 
-  const exportResults = (fmt: 'csv' | 'json') => {
+  const exportResults = (fmt: 'csv' | 'json' | 'xlsx') => {
     const st = store.getState();
     const target =
       st.preview ??
@@ -136,6 +138,11 @@ export function MenuBar() {
     const id = selectedId();
     if (id) duplicateNode(id);
   };
+  const selection = () => {
+    const ids = getNodes().filter((n) => n.selected).map((n) => n.id);
+    const one = selectedId();
+    return ids.length ? ids : one ? [one] : [];
+  };
   const setAllSelected = (sel: boolean) => setNodes((nds) => nds.map((n) => ({ ...n, selected: sel })));
   const resetZoom = () => setViewport({ x: 40, y: 20, zoom: 0.9 }, { duration: 300 });
   const runSelected = () => {
@@ -156,9 +163,18 @@ export function MenuBar() {
       { separator: true },
       { label: 'Export results as CSV', icon: 'Download', action: () => exportResults('csv') },
       { label: 'Export results as JSON', icon: 'FileJson', action: () => exportResults('json') },
+      { label: 'Export results as Excel (.xlsx)', icon: 'FileSpreadsheet', action: () => exportResults('xlsx') },
     ],
     Edit: [
-      { label: 'Duplicate node', icon: 'Copy', action: duplicateSelected, shortcut: '⌘D' },
+      { label: 'Undo', icon: 'Undo2', action: undo, shortcut: '⌘Z' },
+      { label: 'Redo', icon: 'Redo2', action: redo, shortcut: '⌘Y' },
+      { separator: true },
+      { label: 'Cut', icon: 'Scissors', action: () => cutNodes(selection()), shortcut: '⌘X' },
+      { label: 'Copy', icon: 'Copy', action: () => copyNodes(selection()), shortcut: '⌘C' },
+      { label: 'Paste', icon: 'ClipboardPaste', action: () => void paste(), shortcut: '⌘V' },
+      { label: 'Duplicate node', icon: 'CopyPlus', action: duplicateSelected, shortcut: '⌘D' },
+      { label: 'Find…', icon: 'Search', action: () => useFind.getState().open('find'), shortcut: '⌘F' },
+      { label: 'Replace…', icon: 'Replace', action: () => useFind.getState().open('replace'), shortcut: '⌘H' },
       { label: 'Delete selected', icon: 'Trash2', action: deleteSelected, shortcut: 'Del' },
       { separator: true },
       { label: 'Select all', icon: 'BoxSelect', action: () => setAllSelected(true), shortcut: '⌘A' },

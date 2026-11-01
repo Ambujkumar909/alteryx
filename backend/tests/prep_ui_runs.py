@@ -14,7 +14,7 @@ import sys
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from harness import auth_headers, upload_csv                                   # noqa: E402
+from harness import API, auth_headers, upload_csv                                   # noqa: E402
 from verify_real_data import REPO, import_yxmd                   # noqa: E402
 from verify_real_sm import upload_file, read_map                 # noqa: E402
 
@@ -23,7 +23,7 @@ OUT = sys.argv[1] if len(sys.argv) > 1 else '.'
 
 def run_graph(wf):
     body = json.dumps({'workflow': wf}).encode()
-    req = urllib.request.Request('http://localhost:8000/api/run/graph', data=body,
+    req = urllib.request.Request(API + '/api/run/graph', data=body,
                                  headers={'Content-Type': 'application/json', **auth_headers()})
     events = []
     with urllib.request.urlopen(req) as r:

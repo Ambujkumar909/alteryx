@@ -439,7 +439,9 @@ def _cfg_select(c: ET.Element) -> dict:
         if f.get("type"):
             entry["type"] = _vtype(f.get("type"))     # sqltype() understands Alteryx names
         cols[name] = entry
-    return {"grid": {"order": order, "cols": cols}, "unknown": unknown}
+    oc = c.find("OrderChanged")
+    return {"grid": {"order": order, "cols": cols}, "unknown": unknown,
+            "orderChanged": (oc.get("value", "False").lower() == "true") if oc is not None else None}
 
 
 def _cfg_filter(c: ET.Element) -> tuple[dict, list[str]]:

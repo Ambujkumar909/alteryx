@@ -12,6 +12,7 @@ So a case checks the importer and the engine against Alteryx itself, not against
 anyone's reading of the help pages. Needs only `pip install duckdb tzdata`.
 """
 import csv
+import json
 import datetime as dt
 import math
 import os
@@ -22,7 +23,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 import duckdb  # noqa: E402
 
-from app import ayx_functions, yxmd  # noqa: E402
+from app import ayx_functions, yxdb, yxmd  # noqa: E402
 from app import devtools, engine  # noqa: E402
 from app.engine import Compiler, compile_workflow, q  # noqa: E402
 from app.udfs import register_udfs  # noqa: E402
@@ -157,14 +158,19 @@ POLY = ("grp,seq,lon,lat\nA,1,-105.30,40.00\nA,2,-105.20,40.00\nA,3,-105.20,40.1
         "B,1,73.80,18.50\nB,2,73.95,18.50\nB,3,73.90,18.62\n")
 PAIRS = ("id,lon,lat,slon,slat\n1,-105.27,40.015,-104.99,39.74\n2,73.8567,18.5204,72.8777,19.076\n"
          "3,-74.006,40.7128,-0.1278,51.5074\n4,151.2093,-33.8688,-58.3816,-34.6037\n")
+POLY3 = ("grp,seq,lon,lat\nA,1,-105.30,40.00\nA,2,-105.20,40.00\nA,3,-105.20,40.10\nA,4,-105.25,40.15\n"
+         "A,5,-105.30,40.10\nC,1,-104.90,39.70\nC,2,-104.80,39.70\nC,3,-104.85,39.80\n"
+         "B,1,-105.00,40.50\nB,2,-104.90,40.50\nB,3,-104.90,40.60\nB,4,-105.00,40.60\n")
 NEARBY = "id,lon,lat,slon,slat\n1,-105.27,40.015,-105.10,40.17\n"
 POLY_A = "grp,seq,lon,lat\nA,1,-105.30,40.00\nA,2,-105.20,40.00\nA,3,-105.20,40.10\nA,4,-105.30,40.10\n"
 STORES = "store,lon,lat\nS1,-105.0,39.9\nS2,73.0,19.0\nS3,-105.2,40.3\n"
 TRADE = sp("TradeArea", '<SpatialObj field="Centroid" includeOut="True" /><Units units="Miles" noOverlap="False" />'
             '<Radius_FromField value="False" /><Radii>1,3</Radii>')
+MATCH_SEL = ('<SelectConfiguration><Configuration outputConnection="Matched"><OrderChanged value="False" /><C'
+             'ommaDecimal value="False" /><SelectFields><SelectField field="*Unknown" selected="True" /></SelectFields></Configuration></SelectConfiguration>')
 NEAR = ('<Target SpatialObj="Centroid" /><Universe SpatialObj="Centroid" /><HowMany value="{n}" />'
         '<MaxDistance value="{d}" /><MaxDistanceUnits>Miles</MaxDistanceUnits><Ignore0 value="False" />'
-        '<DriveTimeDataSet>Latest</DriveTimeDataSet>')
+        '<DriveTimeDataSet>Latest</DriveTimeDataSet>' + MATCH_SEL)
 FIRST = "Field1,Field2,Field3,Field4,Field5\nAddress,City,ZIP,,\n3825 Iris Ave,Boulder,80301,x,y\n"
 
 # (case name, Text Input csv, tool, optional right-input csv)
@@ -242,6 +248,7 @@ CASES = [
     ("sp_polybuild", POLY, [points(), polybuild()], None),
     ("sp_polybuild_line", POLY, [points(), polybuild("SequencePolyline")], None),
     ("sp_polybuild_hull", POLY, [points(), polybuild("ConvexHull")], None),
+    ("sp_polybuild_groups", POLY3, [points(), polybuild()], None),  # which order do groups come out in?
     ("sp_info_poly", POLY, [points(), polybuild(), info("SpatialObj_Built")], None),
     ("sp_polysplit_point", POLY, [points(), polybuild(), sp("PolySplit", '<SpatialObj field="SpatialObj_Built" />'
                                                          '<SplitTo type="Point" />')], None),
@@ -274,10 +281,10 @@ CASES = [
                                                           '<GridSize value="3" /><Units>Kilometers</Units>'
                                                           '<GridPerObject value="True" /><ClipToPoly value="True" />')], None),
     ("sp_spatialmatch", MPTS, [points(), sp("SpatialMatch", '<Target SpatialObj="Centroid" /><Universe SpatialObj='
-                                            '"SpatialObj_Built" /><Method method="Within" />', out="Matched",
+                                            '"SpatialObj_Built" /><Method method="Within" />' + MATCH_SEL, out="Matched",
                                             right=(POLY, [points(), polybuild()]))], None),
     ("sp_spatialmatch_unmatched", MPTS, [points(), sp("SpatialMatch", '<Target SpatialObj="Centroid" /><Universe SpatialObj='
-                                                      '"SpatialObj_Built" /><Method method="Within" />', out="Unmatched",
+                                                      '"SpatialObj_Built" /><Method method="Within" />' + MATCH_SEL, out="Unmatched",
                                                       right=(POLY, [points(), polybuild()]))], None),
     ("sp_findnearest", MPTS, [points(), sp("FindNearest", NEAR.format(n=2, d=3000), out="Matched",
                                            right=(STORES, [points()]))], None),
@@ -440,7 +447,8 @@ def _same(a, b) -> bool:
         if a is None or b is None:
             return a is None and b is None
         if isinstance(a, (int, float)) and not isinstance(a, bool):
-            return math.isclose(float(a), float(b), rel_tol=1e-9, abs_tol=1e-9)
+            # 1e-8: Designer's own spatial measures differ from any re-derivation by ~3e-9
+            return math.isclose(float(a), float(b), rel_tol=1e-8, abs_tol=1e-9)
         a = str(a)
     if a.startswith('{ "type"') or a.startswith('{"type"'):
         return _same_geom(a, b) is None
@@ -481,7 +489,14 @@ def check() -> int:
             continue
         ran += 1
         if path.endswith(".yxdb"):
-            fields, rows = yxdb.read(path)
+            try:
+                fields, rows = yxdb.read(path)
+            except ValueError:  # AMP's 'e2' .yxdb: decoded by Alteryx's own reader (yxdb_to_json.py)
+                if not os.path.exists(path + ".json"):
+                    fails.append((name, "run alteryx_truth/yxdb_to_json.py with Alteryx's Python first"))
+                    continue
+                doc = json.load(open(path + ".json", encoding="utf-8"))
+                fields, rows = doc["fields"], doc["rows"]
             want = [[f["name"] for f in fields]] + [list(r) for r in rows]
         else:
             want = list(csv.reader(open(path, encoding="utf-8-sig")))

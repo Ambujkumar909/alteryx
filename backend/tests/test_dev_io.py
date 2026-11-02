@@ -51,14 +51,16 @@ w = Wf()
 w.node("velocity.blobinput", {"source": bid}, nid="bi")
 w.node("velocity.blobconvert", {"toBlob": False, "field": "Blob", "mode": "md5"}, nid="md5")
 w.edge("bi", "md5")
-got = {r["FileName"]: r["Blob"] for r in run(w.json(), "md5")}
-S.check("Blob Input", "reads every file of the bundle", sorted(got), sorted(FILES))
-S.check("Blob Input", "bytes arrive intact (MD5)", got.get("a.txt"), hashlib.md5(b"hello").hexdigest())
+got = sorted(r["Blob"] for r in run(w.json(), "md5"))  # Designer outputs only the Blob field
+S.check("Blob Input", "reads every file of the bundle, bytes intact (MD5)", got,
+        sorted(hashlib.md5(v).hexdigest() for v in FILES.values()))
 
 # ---- Blob Output: files land in a new bundle, downloadable as a zip ----------
 w2 = Wf()
-w2.node("velocity.blobinput", {"source": bid}, nid="bi")
+w2.node("velocity.textinput", {"csv": "FileName\na.txt\nb.csv\n"}, nid="names")
+w2.node("velocity.blobinput", {"source": bid, "field": "FileName"}, nid="bi")
 w2.node("velocity.bloboutput", {"blobField": "Blob", "nameField": "FileName", "modify": "FileName"}, nid="bo")
+w2.edge("names", "bi")
 w2.edge("bi", "bo")
 ev = run_graph(w2.json())
 msg = " ".join(m["text"] for m in ev.get("bo", {}).get("messages", []))
@@ -112,7 +114,7 @@ w5.node("velocity.distance", {"source": "Centroid", "dest": "Store", "outputDist
 for a, b in (("ti", "p1"), ("p1", "rn"), ("rn", "p2"), ("p2", "d")):
     w5.edge(a, b)
 r = run(w5.json(), "d")[0]
-S.check("Spatial", "Boulder -> Denver geodesic miles", round(r["DistanceMiles"], 3), 24.114)
+S.check("Spatial", "Boulder -> Denver miles, as Designer prints", round(r["DistanceMiles"], 6), 24.099785)
 S.check("Spatial", "cardinal direction", r["Direction"], "SE")
 
 sys.exit(1 if S.summary() else 0)

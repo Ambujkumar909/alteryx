@@ -268,8 +268,8 @@ SPATIAL_TOOLS = {"velocity.createpoints", "velocity.distance", "velocity.spatial
                  "velocity.spatialprocess"}
 
 _ALTERYX_FMT_TOK = {
-    "Month": "%B", "Mon": "%b", "day": "%A", "dy": "%a",
-    "yyyy": "%Y", "yy": "%y", "MM": "%m", "dd": "%d", "HH": "%H", "hh": "%I",
+    "Month": "%B", "Mon.": "%b", "Mon": "%b", "day": "%A", "dy.": "%a", "dy": "%a",
+    "yyyy": "%Y", "yy": "%y", "MM": "%m", "dd": "%d", "HH": "%H", "hh": "%H",
     "mm": "%M", "ss": "%S", "ffff": "%f", "fff": "%f", "ff": "%f", "tt": "%p",
     "M": "%m", "d": "%d", "H": "%H", "h": "%I", "s": "%S", "y": "%y",
 }
@@ -597,12 +597,20 @@ class Compiler:
             if cfg.get("cardinal"):
                 cols.append(f"ayx_st_cardinal({q(src)}, {q(dst)}) AS \"Direction\"")
             if cfg.get("degrees"):
-                cols.append(f"ayx_st_degrees({q(src)}, {q(dst)}) AS \"DirectionDegrees\"")
+                cols.append(f"CAST(ayx_st_degrees({q(src)}, {q(dst)}) AS FLOAT) AS \"DirectionDegrees\"")
             if not cols:
                 raise CompileError("Tool configured to do no calculations and have no output.")
             return f"SELECT *, {', '.join(cols)} FROM ({inp}) _s"
 
         if tool == "velocity.spatialinfo":
+            taken = {m["name"].lower() for m in self.probe(inp)} if self.probe else set()
+
+            def fresh(n: str) -> str:  # Designer renames a clashing new field to <name>2, <name>3...
+                k, cand = 2, n
+                while cand.lower() in taken:
+                    cand, k = f"{n}{k}", k + 1
+                taken.add(cand.lower())
+                return cand
             out = []
             for item in cfg.get("items") or ["AreaMi"]:
                 num = {"AreaMi": ["AreaSqMi"], "AreaKm": ["AreaSqKm"], "LengthMi": ["LengthMi"],
@@ -613,11 +621,11 @@ class Compiler:
                        "EndPointsObj": ["Start", "End"]}.get(item)
                 if num:
                     cast = "INTEGER" if item in ("NumParts", "NumPoints") else "DOUBLE"
-                    out += [f"CAST(ayx_st_info({g}, '{n}') AS {cast}) AS {q(n)}" for n in num]
+                    out += [f"CAST(ayx_st_info({g}, '{n}') AS {cast}) AS {q(fresh(n))}" for n in num]
                 elif obj:
-                    out += [f"ayx_st_info_obj({g}, '{n}') AS {q(n)}" for n in obj]
+                    out += [f"ayx_st_info_obj({g}, '{n}') AS {q(fresh(n))}" for n in obj]
                 elif item == "ObjType":
-                    out.append(f"ayx_st_type({g}) AS \"SpatialObjType\"")
+                    out.append(f"ayx_st_type({g}) AS {q(fresh('ObjType'))}")
                 else:
                     raise CompileError(f'Unknown SpatialInfo Item: "{item}"')
             return f"SELECT *, {', '.join(out)} FROM ({inp}) _s"
@@ -644,9 +652,11 @@ class Compiler:
                     raise CompileError(f"There is a syntax error in the Radii: {cfg.get('radii')}.") from e
             if not radii:
                 raise CompileError("A radius is required for this tool.")
-            parts = [f"SELECT *, ayx_st_buffer({g}, {r}, {ul}) AS \"SpatialObject_TradeArea\", {r} AS \"RadiusSize\" "
-                     f"FROM ({inp}) _s" for r in radii]
-            body = " UNION ALL ".join(f"({p})" for p in parts)
+            numbered = f"SELECT *, row_number() OVER () AS _rn FROM ({inp}) _a"
+            parts = [f"SELECT *, ayx_st_buffer({g}, {r}, {ul}) AS \"SpatialObject_TradeArea\", {r} AS \"RadiusSize\", "
+                     f"{k} AS _rk FROM ({numbered}) _s" for k, r in enumerate(radii)]
+            body = ("SELECT * EXCLUDE (_rn, _rk) FROM (" + " UNION ALL ".join(f"({p})" for p in parts)
+                    + ") _u ORDER BY _rn, _rk")
             return body if cfg.get("includeSource", True) else f"SELECT * EXCLUDE ({g}) FROM ({body}) _k"
 
         if tool == "velocity.polybuild":
@@ -656,12 +666,14 @@ class Compiler:
             numbered = f"(SELECT *, row_number() OVER () AS _rn FROM ({inp}) _r) _s"
             if not grp:
                 return f"SELECT {built} FROM {numbered}"
-            return f"SELECT {q(grp)}, {built} FROM {numbered} GROUP BY {q(grp)} ORDER BY min(_rn)"
+            # ponytail: Designer emitted group B before A; reverse first appearance is a guess the
+            # 3-group truth case (sp_polybuild_groups) will confirm or correct.
+            return f"SELECT {q(grp)}, {built} FROM {numbered} GROUP BY {q(grp)} ORDER BY min(_rn) DESC"
 
         if tool == "velocity.polysplit":
             how = str(cfg.get("splitTo") or "Point")
-            hole = ', p.h AS "Split_IsHole"' if how.lower() != "point" else ""
-            return (f"SELECT s.* EXCLUDE (_parts, _rn), p.g AS \"Split_SpatialObj\", p.n AS \"Split_SequenceNum\"{hole} "
+            extra = ', p.n AS "Split_SequenceNum"' if how.lower() == "point" else ""
+            return (f"SELECT s.* EXCLUDE (_parts, _rn, {g}), p.g AS \"Split_SpatialObj\"{extra} "
                     f"FROM (SELECT *, ayx_st_split({g}, {_str_lit(how)}) AS _parts, row_number() OVER () AS _rn "
                     f"FROM ({inp}) _a) s, UNNEST(s._parts) AS u(p) ORDER BY s._rn, p.n")
 
@@ -669,7 +681,7 @@ class Compiler:
             size = float(cfg.get("size") or 1)
             clip = "TRUE" if cfg.get("clip") else "FALSE"
             if cfg.get("perObject"):
-                return (f"SELECT s.* EXCLUDE (_cells, _rn), c.name AS \"GridName\", c.g AS \"Grid\" FROM "
+                return (f"SELECT s.* EXCLUDE (_cells, _rn, {g}), c.name AS \"GridName\", c.g AS \"Grid\" FROM "
                         f"(SELECT *, ayx_st_grid({g}, {size}, {ul}, {clip}) AS _cells, row_number() OVER () AS _rn "
                         f"FROM ({inp}) _a) s, UNNEST(s._cells) AS u(c) ORDER BY s._rn, c.k")
             return (f"SELECT c.name AS \"GridName\", c.g AS \"Grid\" FROM (SELECT ayx_st_grid(ayx_st_union(list({g})), "
@@ -830,6 +842,12 @@ class Compiler:
                     avail = {m["name"].lower(): m["name"] for m in self.probe(inp)}
                 except Exception:  # noqa: BLE001 - no probe, trust the config
                     avail = {}
+            if cfg.get("orderChanged") is False and avail:
+                # Designer's OrderChanged="False": fields keep their INCOMING order (seen in
+                # a real run); the list only says keep / rename / retype.
+                by_low = {n.lower(): n for n in order}
+                order = [by_low.get(low, real) for low, real in avail.items()
+                         if low in by_low or cfg.get("unknown")]
             parts, taken = [], set()
             for name in order:
                 c = colcfg.get(name, {})
@@ -1238,7 +1256,7 @@ class Compiler:
             if not chosen:
                 raise CompileError(f"Cannot access file: {want}")
             lut = ", ".join(f"({k}, {_str_lit(n)}, {_str_lit(p)})" for k, (n, p) in enumerate(chosen))
-            return (f"SELECT m.\"FileName\", b.content AS \"Blob\" FROM (VALUES {lut}) m(_k, \"FileName\", _p) "
+            return (f"SELECT b.content AS \"Blob\" FROM (VALUES {lut}) m(_k, \"FileName\", _p) "
                     f"JOIN read_blob([{', '.join(_str_lit(p) for _, p in chosen)}]) b ON b.filename = m._p ORDER BY m._k")
 
         if tool == "velocity.datetimenow":

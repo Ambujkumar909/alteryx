@@ -55,10 +55,56 @@ def load(text):
     return sg.shape(g)
 
 
+def _cw(geom):
+    """Designer stores polygon rings clockwise (holes counter-clockwise), keeping the start point."""
+    from shapely.geometry.polygon import orient
+    if geom.geom_type == "Polygon":
+        return orient(geom, -1.0)
+    if geom.geom_type == "MultiPolygon":
+        return sg.MultiPolygon([orient(p, -1.0) for p in geom.geoms])
+    return geom
+
+
 def dump(geom) -> "str | None":
     if geom is None or geom.is_empty:
         return None
-    return json.dumps(sg.mapping(geom), separators=(",", ":"))
+    return json.dumps(sg.mapping(_cw(geom)), separators=(",", ":"))
+
+
+R_AYX_MI = 3956.5625  # Designer's sphere: DistanceMiles, buffers and grids all use it
+
+
+def destination(lon, lat, bearing_deg, miles):
+    """The point `miles` from (lon, lat) along a great circle on Designer's sphere."""
+    p1, l1, b, d = math.radians(lat), math.radians(lon), math.radians(bearing_deg), miles / R_AYX_MI
+    p2 = math.asin(math.sin(p1) * math.cos(d) + math.cos(p1) * math.sin(d) * math.cos(b))
+    l2 = l1 + math.atan2(math.sin(b) * math.sin(d) * math.cos(p1), math.cos(d) - math.sin(p1) * math.sin(p2))
+    return (math.degrees(l2) + 540) % 360 - 180, math.degrees(p2)
+
+
+def circle(lon, lat, miles):
+    """Designer's point buffer: 100 vertices, due east first, clockwise in 3.6 degree steps,
+    offset in plain degrees (latitude by d/R, longitude by d/(R cos lat)) on its sphere —
+    matches Designer's 10-mile circles to its printed 6 decimals."""
+    k_lat = math.degrees(miles / R_AYX_MI)
+    k_lon = k_lat / math.cos(math.radians(lat))
+    ring = [(lon + k_lon * math.sin(math.radians(90 + 3.6 * k)), lat + k_lat * math.cos(math.radians(90 + 3.6 * k)))
+            for k in range(100)]
+    return sg.Polygon(ring + ring[:1])
+
+
+def sphere_miles(lon1, lat1, lon2, lat2) -> float:
+    """Designer's DistanceMiles: great circle on its 3956.5625-mile sphere."""
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    c = math.sin(p1) * math.sin(p2) + math.cos(p1) * math.cos(p2) * math.cos(math.radians(lon2 - lon1))
+    return math.acos(max(-1.0, min(1.0, c))) * R_AYX_MI
+
+
+def rhumb_bearing(lon1, lat1, lon2, lat2) -> float:
+    """Designer's DirectionDegrees: rhumb-line bearing, longitude difference NOT wrapped."""
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dpsi = math.log(math.tan(math.pi / 4 + p2 / 2) / math.tan(math.pi / 4 + p1 / 2))
+    return math.degrees(math.atan2(math.radians(lon2 - lon1), dpsi)) % 360
 
 
 # ---------------------------------------------------------------- geodesics ---
@@ -131,15 +177,15 @@ class Local:
         cc = math.sin(self.p0) * math.sin(p) + math.cos(self.p0) * math.cos(p) * math.cos(l - self.l0)
         c = math.acos(max(-1.0, min(1.0, cc)))
         k = c / math.sin(c) if c else 1.0
-        x = R_MEAN_MI * k * math.cos(p) * math.sin(l - self.l0)
-        y = R_MEAN_MI * k * (math.cos(self.p0) * math.sin(p) - math.sin(self.p0) * math.cos(p) * math.cos(l - self.l0))
+        x = R_AYX_MI * k * math.cos(p) * math.sin(l - self.l0)
+        y = R_AYX_MI * k * (math.cos(self.p0) * math.sin(p) - math.sin(self.p0) * math.cos(p) * math.cos(l - self.l0))
         return x, y
 
     def inv(self, x, y, *_):
         rho = math.hypot(x, y)
         if rho == 0:
             return math.degrees(self.l0), math.degrees(self.p0)
-        c = rho / R_MEAN_MI
+        c = rho / R_AYX_MI
         p = math.asin(math.cos(c) * math.sin(self.p0) + y * math.sin(c) * math.cos(self.p0) / rho)
         l = self.l0 + math.atan2(x * math.sin(c), rho * math.cos(self.p0) * math.cos(c) - y * math.sin(self.p0) * math.sin(c))
         return (math.degrees(l) + 540) % 360 - 180, math.degrees(p)
@@ -158,13 +204,35 @@ def local_for(g) -> Local:
 
 # ---------------------------------------------------------------- measures ---
 
+E2_WGS = F_WGS * (2 - F_WGS)
+E_WGS = math.sqrt(E2_WGS)
+# Designer's areas are WGS84 ellipsoid areas of polygons whose edges are straight in lon/lat,
+# times this factor (measured: both truth polygons, at 18.5 and 40 degrees, agree to 3e-9).
+# ponytail: the factor's origin is unknown — re-derive if a truth case disagrees.
+AREA_SCALE = (1 - 2.528025119752364e-05) * (1 + 6.39e-10)
+_GAUSS = [(-0.9739065285171717, 0.0666713443086881), (-0.8650633666889845, 0.1494513491505806),
+          (-0.6794095682990244, 0.2190863625159820), (-0.4333953941292472, 0.2692667193099963),
+          (-0.1488743389816312, 0.2955242247147529), (0.1488743389816312, 0.2955242247147529),
+          (0.4333953941292472, 0.2692667193099963), (0.6794095682990244, 0.2190863625159820),
+          (0.8650633666889845, 0.1494513491505806), (0.9739065285171717, 0.0666713443086881)]
+
+
+def _q(lat_rad: float) -> float:
+    """Ellipsoid area between the equator and a latitude, per radian of longitude, / (a^2/2)."""
+    s = math.sin(lat_rad)
+    return (1 - E2_WGS) * (s / (1 - E2_WGS * s * s) - math.log((1 - E_WGS * s) / (1 + E_WGS * s)) / (2 * E_WGS))
+
+
 def _ring_area(coords) -> float:
-    """Signed spherical area of a lon/lat ring, square miles (sphere of equal area)."""
+    """Signed ellipsoid area (square miles) of a lon/lat ring with straight lon/lat edges."""
     tot = 0.0
     pts = list(coords)
     for (x1, y1), (x2, y2) in zip(pts, pts[1:] + pts[:1]):
-        tot += math.radians(x2 - x1) * (2 + math.sin(math.radians(y1)) + math.sin(math.radians(y2)))
-    return tot * R_AUTH_MI ** 2 / 2
+        if x1 == x2:
+            continue
+        mean_q = sum(w * _q(math.radians(y1 + (y2 - y1) * (t + 1) / 2)) for t, w in _GAUSS) / 2
+        tot += math.radians(x2 - x1) * mean_q
+    return tot * (A_WGS / 1609.344) ** 2 / 2 * AREA_SCALE
 
 
 def area_mi(g) -> float:
@@ -188,7 +256,10 @@ def _lines(g) -> list:
 def length_mi(g) -> float:
     if g is None:
         return None
-    return sum(vincenty(*a, *b)[0] for line in _lines(g) for a, b in zip(line, line[1:]))
+    # ponytail: measured — Designer's LengthMi is its 3956.5625-mile great circle times
+    # (1 + 2.13e-8) on both truth polygons; the constant behind it is not known.
+    k = 1 + 2.13e-8
+    return k * sum(sphere_miles(*a, *b) for line in _lines(g) for a, b in zip(line, line[1:]))
 
 
 def parts(g) -> int:
@@ -208,7 +279,8 @@ def points(g) -> int:
         return 1
     if hasattr(g, "geoms") and g.geom_type == "MultiPoint":
         return len(g.geoms)
-    return sum(len(line) for line in _lines(g))
+    ring = g.geom_type.endswith("Polygon")  # a ring's closing point is not counted
+    return sum(len(line) - ring for line in _lines(g))
 
 
 OBJ_TYPE = {"Point": "Point", "MultiPoint": "MultiPoint", "LineString": "Line", "MultiLineString": "Line",
@@ -228,13 +300,13 @@ def distance_mi(src, dst, inside_edge: bool = False) -> "tuple[float, float] | N
         return None
     p = src if src.geom_type == "Point" else src.centroid
     if dst.geom_type == "Point":
-        return vincenty(p.x, p.y, dst.x, dst.y)
+        return sphere_miles(p.x, p.y, dst.x, dst.y), rhumb_bearing(p.x, p.y, dst.x, dst.y)
     loc = Local(p.x, p.y)
     plane = loc.to_plane(dst)
     origin = sg.Point(0, 0)
     near = so.nearest_points(origin, plane.boundary if inside_edge and plane.contains(origin) else plane)[1]
     lon, lat = loc.inv(near.x, near.y)
-    d, az = vincenty(p.x, p.y, lon, lat)
+    d, az = sphere_miles(p.x, p.y, lon, lat), rhumb_bearing(p.x, p.y, lon, lat)
     if plane.geom_type.endswith("Polygon") and plane.contains(origin):
         return (-d if inside_edge else 0.0), az
     return d, az
@@ -243,15 +315,87 @@ def distance_mi(src, dst, inside_edge: bool = False) -> "tuple[float, float] | N
 def buffer_mi(g, miles: float, resolution: int = 16):
     if g is None:
         return None
+    if g.geom_type == "Point":
+        return circle(g.x, g.y, miles)
+    if g.geom_type == "Polygon" and miles > 0 and not g.interiors:
+        out = _buffer_ring(list(_cw(g).exterior.coords)[:-1], miles)
+        if out is not None:
+            return out
+    # ponytail: lines / polygons are buffered in a local plane; Designer's corner
+    # rounding for these is not pinned down yet (point buffers are exact).
     loc = local_for(g)
     return loc.to_globe(loc.to_plane(g).buffer(miles, quad_segs=resolution))
 
 
-def generalize_mi(g, miles: float):
-    if g is None:
+def _buffer_ring(ring: list, miles: float):
+    """Designer's polygon buffer (matched on a truth triangle): walk the clockwise ring; at
+    each corner sweep an arc from the incoming edge's outward normal to the outgoing one in
+    floor(sweep / 15) equal steps; straight offset edges join the arcs. Edge directions
+    are taken in raw lon/lat degrees, offsets on Designer's sphere at the corner's latitude.
+    Returns None for a ring with a concave corner (handled by the general buffer)."""
+    n = len(ring)
+    if n < 3:
         return None
-    loc = local_for(g)
-    return loc.to_globe(loc.to_plane(g).simplify(miles, preserve_topology=True))
+    k_lat = math.degrees(miles / R_AYX_MI)
+
+    def normal(p, q):  # outward normal (compass degrees) of edge p->q on a clockwise ring
+        return (math.degrees(math.atan2(q[0] - p[0], q[1] - p[1])) - 90) % 360
+    pts = []
+    for i in range(n):
+        prev, v, nxt = ring[i - 1], ring[i], ring[(i + 1) % n]
+        a_in, a_out = normal(prev, v), normal(v, nxt)
+        sweep = (a_out - a_in) % 360
+        if sweep > 180:
+            return None  # ponytail: concave corner — Designer's handling not pinned down yet
+        steps = max(1, math.floor(sweep / 15 + 1e-9))  # fits 90->6, 112.6->7, 117.6->7, 129.8->8
+        k_lon = k_lat / math.cos(math.radians(v[1]))
+        for k in range(steps + 1):
+            t = math.radians(a_in + sweep * k / steps)
+            pts.append((v[0] + k_lon * math.sin(t), v[1] + k_lat * math.cos(t)))
+    return sg.Polygon(pts + pts[:1])
+
+
+def _douglas_peucker(pts: list, eps: float) -> list:
+    """Indexes kept by Douglas-Peucker over an open point list (a ring keeps its closing point)."""
+    keep = {0, len(pts) - 1}
+    stack = [(0, len(pts) - 1)]
+    while stack:
+        i, j = stack.pop()
+        (x1, y1), (x2, y2) = pts[i], pts[j]
+        dx, dy = x2 - x1, y2 - y1
+        span = math.hypot(dx, dy)
+        best, far = -1.0, None
+        for k in range(i + 1, j):
+            px, py = pts[k][0] - x1, pts[k][1] - y1
+            # ponytail: on exact ties (a circle) Designer's choice follows its float noise; this
+            # form matches its 3-mile truth circle, the 1-mile one differs by one tied vertex.
+            d = abs(dx * py - dy * px) / span if span else math.hypot(px, py)
+            if d > best:
+                best, far = d, k
+        if far is not None and best > eps:
+            keep.add(far)
+            stack += [(i, far), (far, j)]
+    return sorted(keep)
+
+
+def generalize_mi(g, miles: float):
+    """Designer's Generalize: Douglas-Peucker in raw lon/lat degrees, the threshold turned
+    into degrees on its sphere (matched the vertices kept on two truth circles)."""
+    if g is None or g.geom_type == "Point":
+        return g
+    eps = math.degrees(miles / R_AYX_MI)
+
+    def line(coords):
+        c = list(coords)
+        return [c[k] for k in _douglas_peucker(c, eps)]
+
+    def one(p):
+        if p.geom_type == "Polygon":
+            return sg.Polygon(line(_cw(p).exterior.coords), [line(h.coords) for h in _cw(p).interiors])
+        if p.geom_type == "LineString":
+            return sg.LineString(line(p.coords))
+        return p
+    return type(g)([one(p) for p in g.geoms]) if hasattr(g, "geoms") else one(g)
 
 
 def smooth_mi(g, passes: int, max_radius_mi: float):
@@ -287,25 +431,28 @@ def smooth_mi(g, passes: int, max_radius_mi: float):
 
 
 def grid(g, size_mi: float, clip: bool = False) -> list:
-    """[(name, cell)] covering g's extent with size_mi squares (rows from the top)."""
+    """Designer's Make Grid: cells Grid{col}_{row} from the extent's top-left corner, size_mi
+    tall on its sphere; each row's width is measured on that row's edge nearer the equator."""
     if g is None:
         return []
-    loc = local_for(g)
-    plane = loc.to_plane(g)
-    x0, y0, x1, y1 = plane.bounds
-    cols = max(1, math.ceil((x1 - x0) / size_mi))
-    rows = max(1, math.ceil((y1 - y0) / size_mi))
-    out = []
-    for r in range(rows):
-        for c in range(cols):
-            cell = sg.box(x0 + c * size_mi, y1 - (r + 1) * size_mi, x0 + (c + 1) * size_mi, y1 - r * size_mi)
+    x0, y0, x1, y1 = g.bounds
+    per_deg = R_AYX_MI * math.pi / 180
+    dlat = size_mi / per_deg
+    out, r = [], 0
+    while y1 - r * dlat > y0 or r == 0:
+        top, bottom = y1 - r * dlat, y1 - (r + 1) * dlat
+        ref = 0.0 if top * bottom < 0 else min(abs(top), abs(bottom))
+        dlon = size_mi / (per_deg * math.cos(math.radians(ref)))
+        c = 0
+        while x0 + c * dlon < x1 or c == 0:
+            left, right = x0 + c * dlon, x0 + (c + 1) * dlon
+            cell = sg.Polygon([(left, top), (right, top), (right, bottom), (left, bottom), (left, top)])
             if clip:
-                cell = cell.intersection(plane)
-                if cell.is_empty:
-                    continue
-            elif g.geom_type.endswith("Polygon") and not cell.intersects(plane):
-                continue
-            out.append((f"{r + 1}-{c + 1}", loc.to_globe(cell)))
+                cell = cell.intersection(g)
+            if not cell.is_empty:
+                out.append((f"Grid{c}_{r}", cell))
+            c += 1
+        r += 1
     return out
 
 
@@ -350,6 +497,18 @@ def _units(u):
     return UNIT_MI.get(str(u or "miles").lower(), 1.0)
 
 
+def _ends(g):
+    """Start / end vertex as Designer reports them: rings in stored (clockwise) order, and a
+    ring's end is its last vertex before the closing point."""
+    if g.geom_type == "Point":
+        return (g.x, g.y), (g.x, g.y)
+    lines = _lines(_cw(g))
+    if not lines:
+        return (None, None), (None, None)
+    last = lines[-1]
+    return lines[0][0], (last[-2] if g.geom_type.endswith("Polygon") and len(last) > 1 else last[-1])
+
+
 def _info(text, item):
     g = load(text)
     if g is None:
@@ -369,8 +528,7 @@ def _info(text, item):
         return points(g)
     c = centroid(g)
     x0, y0, x1, y1 = g.bounds
-    line = _lines(g)
-    start, end = (line[0][0], line[-1][-1]) if line else ((g.x, g.y),) * 2 if g.geom_type == "Point" else ((None, None),) * 2
+    start, end = _ends(g)
     return {"CentroidX": c.x, "CentroidY": c.y, "BR_Left": x0, "BR_Right": x1, "BR_Top": y1, "BR_Bottom": y0,
             "Start_X": start[0], "Start_Y": start[1], "End_X": end[0], "End_Y": end[1]}.get(it)
 
@@ -381,9 +539,15 @@ def _info_obj(text, item):
         return None
     x0, y0, x1, y1 = g.bounds
     line = _lines(g)
-    return dump({"Centroid": centroid(g), "BR_Polygon": sg.box(x0, y0, x1, y1),
+    if (x0, y0) == (x1, y1):
+        rect = sg.Point(x0, y0)  # a point's rectangle is the point itself
+    elif x0 == x1 or y0 == y1:
+        rect = sg.LineString([(x0, y1), (x1, y0)])
+    else:  # from the top-left corner, clockwise — as Designer writes it
+        rect = sg.Polygon([(x0, y1), (x1, y1), (x1, y0), (x0, y0), (x0, y1)])
+    return dump({"Centroid": centroid(g), "BR_Polygon": rect,
                  "BR_TopLeft": sg.Point(x0, y1), "BR_BottomRight": sg.Point(x1, y0),
-                 "Start": sg.Point(line[0][0]) if line else g, "End": sg.Point(line[-1][-1]) if line else g}.get(item))
+                 "Start": sg.Point(_ends(g)[0]), "End": sg.Point(_ends(g)[1])}.get(item))
 
 
 def _info_type(text):
@@ -421,10 +585,9 @@ def _poly_split(text, how):
     if g is None:
         return []
     how = str(how or "Point").lower()
-    if how == "point":
-        pts = [c for line in _lines(g) for c in (line[:-1] if g.geom_type.endswith("Polygon") else line)] \
-            if g.geom_type != "Point" else [(g.x, g.y)]
-        return [{"g": dump(sg.Point(p)), "n": k + 1, "h": None} for k, p in enumerate(pts)]
+    if how == "point":  # every vertex in stored (clockwise) order, closing point included, from 0
+        pts = [c for line in _lines(_cw(g)) for c in line] if g.geom_type != "Point" else [(g.x, g.y)]
+        return [{"g": dump(sg.Point(p)), "n": k, "h": None} for k, p in enumerate(pts)]
     polys = [g] if g.geom_type == "Polygon" else list(g.geoms) if hasattr(g, "geoms") else [g]
     out = []
     for p in polys:

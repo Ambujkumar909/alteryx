@@ -15,9 +15,9 @@ _NUM_CELL = re.compile(r"^[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?$")
 def text_input_sql(text: str) -> str:
     """Text Input rows (inline CSV, header first) as a VALUES query.
 
-    A column whose every non-blank cell is numeric becomes DOUBLE (BIGINT when all
-    whole), the rest VARCHAR; a blank cell is Null — the same typing the browser
-    engine applies, so a workflow previews and runs identically."""
+    Typed the way Designer's Text Input types them (seen in its Field Info output):
+    whole numbers Int32 (Int64 past its range), other numbers Double, yyyy-mm-dd
+    Date, True/False Bool, the rest V_String; a blank cell is Null."""
     import csv
     import io
     rows = [r for r in csv.reader(io.StringIO(text.replace("\r", ""))) if r]
@@ -28,11 +28,7 @@ def text_input_sql(text: str) -> str:
     for j, name in enumerate(head):
         cells = [(r[j] if j < len(r) else "").strip() for r in body]
         filled = [c for c in cells if c != ""]
-        if filled and all(_NUM_CELL.match(c) for c in filled):
-            whole = all(re.fullmatch(r"[-+]?\d+", c) for c in filled)
-            cols.append((name, "BIGINT" if whole else "DOUBLE"))
-        else:
-            cols.append((name, "VARCHAR"))
+        cols.append((name, _cell_type(filled)))
     if not body:
         return "SELECT " + ", ".join(f"CAST(NULL AS {t}) AS {q(n)}" for n, t in cols) + " WHERE FALSE"
 
@@ -40,10 +36,29 @@ def text_input_sql(text: str) -> str:
         v = r[j] if j < len(r) else ""
         if (v.strip() if t != "VARCHAR" else v) == "":
             return f"CAST(NULL AS {t})"
-        return f"CAST({v.strip()} AS {t})" if t != "VARCHAR" else "'" + v.replace("'", "''") + "'"
+        if t in ("VARCHAR", "DATE", "TIMESTAMP", "TIME", "BOOLEAN"):
+            lit = "'" + (v if t == "VARCHAR" else v.strip()).replace("'", "''") + "'"
+            return lit if t == "VARCHAR" else f"CAST({lit} AS {t})"
+        return f"CAST({v.strip()} AS {t})"
     values = ", ".join("(" + ", ".join(cell(r, j, t) for j, (_, t) in enumerate(cols)) + ")" for r in body)
     names = ", ".join(q(n) for n, _ in cols)
     return f"SELECT * FROM (VALUES {values}) AS t({names})"
+
+
+def _cell_type(filled: list[str]) -> str:
+    if not filled:
+        return "BOOLEAN"  # Designer types an all-blank column Bool
+    if all(_NUM_CELL.match(c) for c in filled) and not any(re.match(r"[-+]?0\d", c) for c in filled):
+        if all(re.fullmatch(r"[-+]?\d+", c) for c in filled):
+            return "INTEGER" if all(-2**31 <= int(c) < 2**31 for c in filled) else "BIGINT"
+        return "DOUBLE"
+    for t, rx in (("DATE", r"\d{4}-\d\d-\d\d"), ("TIMESTAMP", r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d"),
+                  ("TIME", r"\d\d:\d\d:\d\d")):
+        if all(re.fullmatch(rx, c) for c in filled):
+            return t
+    if all(c.lower() in ("true", "false") for c in filled):
+        return "BOOLEAN"
+    return "VARCHAR"
 
 
 def alteryx_field(raw: str) -> tuple[str, int, int]:
@@ -74,7 +89,7 @@ def alteryx_field(raw: str) -> tuple[str, int, int]:
         return ("Time", 8, -1)
     if "binary" in r:
         return ("Blob", 2147483647, -1)
-    return ("V_WString", 1073741823, -1)
+    return ("V_String", 2147483647, -1)  # what Text Input and Formula strings report
 
 
 _NUMERIC_T = {"Byte", "Int16", "Int32", "Int64", "FixedDecimal", "Float", "Double"}
@@ -95,7 +110,7 @@ def field_meta_sql(fields: list[dict]) -> str:
         lit = lambda v: "'" + str(v).replace("'", "''") + "'"  # noqa: E731
         flags = [t in _NUMERIC_T, t in _STRING_T, t in ("Float", "Double"), t in ("Byte", "Int16", "Int32", "Int64"),
                  t in _STRING_T | _DATE_T, t in _DATE_T, t == "Blob", t == "SpatialObj"]
-        rows.append(f"({lit(f['name'])}, {lit(t)}, {size}::INTEGER, {scale}::SMALLINT, '', '', "
+        rows.append(f"({lit(f['name'])}, {lit(t)}, {size}::INTEGER, {scale if scale >= 0 else "NULL"}::SMALLINT, {lit(f.get('source') or '')}, '', "
                     + ", ".join("TRUE" if x else "FALSE" for x in flags) + f", {k})")
     return f"SELECT * FROM (VALUES {', '.join(rows)}) t({cols})"
 
@@ -207,6 +222,11 @@ def _delim_class(raw: str) -> str:
         else:
             parts.append(ch)
     return "[" + "".join(parts) + "]"
+
+
+def _str_lit(s) -> str:
+    """A quoted SQL string literal."""
+    return "'" + str(s).replace("'", "''") + "'"
 
 
 def _sql_lit(s: str) -> str:
@@ -443,6 +463,75 @@ class Compiler:
             self._stack.discard(key)
         self._memo[key] = sql
         return sql
+
+    def field_sources(self, node_id: str, depth: int = 0) -> dict[str, str]:
+        """Field Info's Source column: where each field (lower-cased name) was made.
+        A Text Input says 'TextInput:', a Formula 'Formula: <expr>', a file input
+        'File: <path>'; every other tool passes its inputs' sources through."""
+        node = self.nodes.get(node_id) or {}
+        tool, cfg = node.get("toolId", ""), node.get("config") or {}
+        if tool == "velocity.textinput":
+            return {"*": "TextInput:"}
+        if tool in ("velocity.input", "velocity.dynamicinput"):
+            return {"*": f"File: {cfg.get('sourcePath') or cfg.get('source') or ''}"}
+        out: dict[str, str] = {}
+        if depth < 200:
+            for e in self.edges:
+                if e["target"] == node_id:
+                    for k, v in self.field_sources(e["source"], depth + 1).items():
+                        out.setdefault(k, v)
+        if tool == "velocity.formula":
+            for fd in cfg.get("formulas") or [{"target": cfg.get("target"), "expression": cfg.get("expression")}]:
+                if fd.get("target"):
+                    out[str(fd["target"]).lower()] = f"Formula: {fd.get('expression') or ''}"
+        return out
+
+    def detoured(self, node_id: str, depth: int = 0) -> bool:
+        """True when the node sits on the side of a Detour that is switched off — Designer
+        does not run those tools at all. A Detour End is live while any input is."""
+        tool = (self.nodes.get(node_id) or {}).get("toolId", "")
+        ins = [e for e in self.edges if e["target"] == node_id]
+        if depth > 500 or not ins:
+            return False
+        dead = []
+        for e in ins:
+            src = self.nodes.get(e["source"]) or {}
+            if src.get("toolId") == "velocity.detour":
+                on = "right" if (src.get("config") or {}).get("right") else "left"
+                dead.append(e["sourceAnchor"] != on or self.detoured(e["source"], depth + 1))
+            else:
+                dead.append(self.detoured(e["source"], depth + 1))
+        return all(dead) if tool == "velocity.detourend" else any(dead)
+
+    def dynreplace_rules(self, node_id: str):
+        """Dynamic Replace's R rows -> (D sql, [(field, [(condition, value, label)])], {field: sql type}).
+        Rules apply in R order and the first true condition wins."""
+        cfg = self.nodes[node_id].get("config") or {}
+        if self.probe is None:
+            raise CompileError("Dynamic Replace needs the engine (it reads the R input's rules)")
+        inp = self.one_input(node_id)
+        rins = self.inputs(node_id, "right")
+        if not rins:
+            raise CompileError("Dynamic Replace: connect the R (Expressions) input")
+        right = self.sql_for(*rins[0])
+        fcol, ecol, vcol = (cfg.get(k) or "" for k in ("nameField", "exprField", "valueField"))
+        rows = self.probe.fetchrow(
+            f"SELECT list(struct_pack(n := CAST({q(fcol)} AS VARCHAR), e := CAST({q(ecol)} AS VARCHAR), "
+            f"v := CAST({q(vcol)} AS VARCHAR))) FROM ({right}) _r")[0] or []
+        types = {f["name"]: f.get("raw") or "VARCHAR" for f in self.probe(inp)}
+        by_lower = {n.lower(): n for n in types}
+        rules: dict[str, list] = {}
+        for r in rows:
+            name = by_lower.get(str(r["n"] or "").lower())
+            if name is None:
+                continue
+            fix = lambda s: s.replace('"_CurrentField_"', q(name)).replace(  # noqa: E731
+                '"_CurrentFieldName_"', _str_lit(name))
+            cond = fix(vel_to_sql(r["e"] or "0"))
+            val = fix(vel_to_sql(r["v"] or "")) if cfg.get("valueIsExpression") else \
+                (_str_lit(r["v"]) if r["v"] is not None else "NULL")
+            rules.setdefault(name, []).append((f"CAST(({cond}) AS BOOLEAN)", val, r["v"]))
+        return inp, list(rules.items()), types
 
     def _dispatch(self, node_id: str, anchor: str) -> str:
         node = self.nodes.get(node_id)
@@ -769,6 +858,8 @@ class Compiler:
             names = [f["name"] for f in fields]
 
             if tool == "velocity.fieldinfo":
+                src = self.field_sources(node_id)
+                fields = [{**f, "source": src.get(f["name"].lower(), src.get("*", ""))} for f in fields]
                 return f'SELECT "Name", "Type", "Size", "Scale", "Source", "Description" FROM ({field_meta_sql(fields)}) m'
 
             if tool == "velocity.dynamicselect":
@@ -836,6 +927,100 @@ class Compiler:
                         new.update({o: r for o, r in zip(sel, repl) if r})
             return "SELECT " + ", ".join(f"{q(n)} AS {q(new[n])}" for n in names) + f" FROM ({body}) _dn" \
                 if names else body
+
+        if tool == "velocity.dynamicreplace":
+            inp, rules, fields = self.dynreplace_rules(node_id)
+            if anchor == "counts":
+                parts = []
+                for name, rs in rules:
+                    idx = "CASE " + " ".join(f"WHEN {c} THEN {k}" for k, (c, _, _) in enumerate(rs)) + " END"
+                    labels = list(dict.fromkeys(lb for _, _, lb in rs))
+                    for lb in labels + [None]:
+                        ks = [str(k) for k, r in enumerate(rs) if r[2] == lb]
+                        cond = f"_i IN ({', '.join(ks)})" if lb is not None else "_i IS NULL"
+                        parts.append(f"SELECT {_str_lit(name)} AS \"FieldName\", "
+                                     f"{_str_lit(lb) if lb is not None else 'NULL'}::VARCHAR AS \"OutputValue\", "
+                                     f"count(*) FILTER (WHERE {cond}) AS \"Count\" FROM (SELECT {idx} AS _i FROM ({inp}) _d)")
+                return " UNION ALL ".join(parts) if parts else \
+                    'SELECT NULL::VARCHAR AS "FieldName", NULL::VARCHAR AS "OutputValue", 0::BIGINT AS "Count" WHERE FALSE'
+            mode = (cfg.get("typeMode") or "autofield").lower()
+            reps = []
+            for name, rs in rules:
+                vals = [v for _, v, _ in rs]
+                if mode == "keep":
+                    vals = [f"TRY_CAST({v} AS {fields[name]})" for v in vals]
+                elif mode == "change":
+                    vals = [f"TRY_CAST({v} AS {sqltype(cfg.get('outputType') or 'string')})" for v in vals]
+                elif len(rs) > 1:  # Autofield: mixed branch types settle on text
+                    vals = [f"CAST({v} AS VARCHAR)" for v in vals]
+                case = "CASE " + " ".join(f"WHEN {c} THEN {v}" for (c, _, _), v in zip(rs, vals)) + " ELSE NULL END"
+                reps.append(f"{case} AS {q(name)}")
+            if (cfg.get("unmatched") or "warn").lower() == "error" and self.probe is not None and rules:
+                for name, rs in rules:
+                    miss = self.probe.fetchrow(
+                        f"SELECT CAST({q(name)} AS VARCHAR) FROM ({inp}) _d WHERE NOT COALESCE("
+                        + " OR ".join(f"COALESCE({c}, FALSE)" for c, _, _ in rs) + ", FALSE) LIMIT 1")
+                    if miss:
+                        v = "[Null]" if miss[0] is None else miss[0]
+                        raise CompileError(f'Unmatched value "{v}" in field "{name}".')
+            return f"SELECT * REPLACE ({', '.join(reps)}) FROM ({inp})" if reps else f"SELECT * FROM ({inp})"
+
+        if tool == "velocity.detour":
+            on = "right" if cfg.get("right") else "left"
+            return f"SELECT * FROM ({self.one_input(node_id)})" + ("" if anchor == on else " WHERE FALSE")
+
+        if tool == "velocity.detourend":
+            live = [s for a in ("left", "right") for s in self.inputs(node_id, a) if not self.detoured(s[0])]
+            if len(live) != 1:
+                raise CompileError("The DetourEnd tool must be combined with a Detour tool and can only accept 1 live input.")
+            return f"SELECT * FROM ({self.sql_for(*live[0])})"
+
+        if tool in ("velocity.message", "velocity.throttle"):
+            inp = self.one_input(node_id)
+            if tool == "velocity.message" and cfg.get("type") == "ErrorStop":
+                # 'Error - And Stop Passing Records': records after the message are not passed on.
+                when = cfg.get("when") or "First"
+                if when == "First":
+                    return f"SELECT * FROM ({inp}) WHERE FALSE"
+                if when == "Filter":
+                    flt = vel_to_sql(cfg.get("filter") or "FALSE")
+                    return (f"SELECT * EXCLUDE (_m_rn, _m_hit) FROM (SELECT *, bool_or(COALESCE({flt}, FALSE)) OVER "
+                            f"(ORDER BY _m_rn ROWS UNBOUNDED PRECEDING) AS _m_hit FROM (SELECT *, row_number() OVER () "
+                            f"AS _m_rn FROM ({inp}) _a) _b) _c WHERE NOT _m_hit")
+            # ponytail: Throttle passes records straight through. AMP itself refuses the tool
+            # ("AMP does not support the Throttle tool"); a rate limit belongs on Download.
+            return f"SELECT * FROM ({inp})"
+
+        if tool in ("velocity.test", "velocity.expectequal"):
+            # No output anchor in Designer; the run reports this tool's messages.
+            ins = self.inputs(node_id, "actual" if tool == "velocity.expectequal" else "input")
+            return f"SELECT * FROM ({self.sql_for(*ins[0])})" if ins else 'SELECT NULL AS "_" WHERE FALSE'
+
+        if tool == "velocity.blobconvert":
+            inp = self.one_input(node_id)
+            fld = cfg.get("field") or ""
+            if not fld:
+                raise CompileError("Blob Convert: choose the field to convert")
+            mode = (cfg.get("mode") or "base64").lower()
+            cp = str(cfg.get("codePage") or "65001").upper()
+            enc = "'utf-16-le'" if cp.startswith("UTF16") or cp in ("1200",) else "'utf8'"
+            c = q(fld)
+            if cfg.get("toBlob"):
+                expr = {"base64": f"from_base64({c})", "hex": f"unhex({c})",
+                        "text": f"ayx_encode({c}, {enc})"}.get(mode)
+            else:
+                expr = {"base64": f"to_base64({c})", "hex": f"upper(hex({c}))", "md5": f"md5({c})",
+                        "sha256": f"sha256({c})", "text": f"ayx_decode({c}, {enc})",
+                        "reportsnippet": c}.get(mode)
+            if expr is None:
+                raise CompileError(f'Unknown mode "{cfg.get("mode")}"')
+            return f"SELECT * REPLACE ({expr} AS {c}) FROM ({inp})"
+
+        if tool == "velocity.base64":
+            fld = cfg.get("field") or ""
+            if not fld:
+                raise CompileError("Base64 Encoder: choose the text field")
+            return f'SELECT *, ayx_base64_macro(CAST({q(fld)} AS VARCHAR)) AS "Base64_encoded" FROM ({self.one_input(node_id)})'
 
         if tool == "velocity.appendfields":
             t = self.sql_for(*self.inputs(node_id, "target")[0])

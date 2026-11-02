@@ -48,6 +48,11 @@ VEL = {
     "buffer-tool": "buffer", "spatial-info-tool": "spatialinfo", "trade-area-tool": "tradearea",
     "poly-build-tool": "polybuild", "poly-split-tool": "polysplit", "heat-map-tool": "heatgrid",
     "street-geocoder-tool": "geocoder",
+    "field-info-tool": "fieldinfo", "dynamic-select-tool": "dynamicselect", "dynamic-rename-tool": "dynamicrename",
+    "dynamic-replace-tool": "dynamicreplace", "detour-tool": "detour", "detour-end-tool": "detourend",
+    "message-tool": "message", "test-tool": "test", "expect-equal-tool": "expectequal", "throttle-tool": "throttle",
+    "blob-convert-tool": "blobconvert", "base64-encoder-tool": "base64", "block-until-done-tool": "blockuntildone",
+    "dynamic-input-tool": "dynamicinput",
     "text-box-tool": "textboxui", "drop-down-tool": "dropdown", "action-tool": "action",
     "control-parameter-tool": "controlparam",
     "field-summary-tool": "fieldsummary", "frequency-table-tool": "frequency", "histogram-tool": "histogram",
@@ -89,7 +94,7 @@ def velocity_state():
             runnable.add(tid)
     backend = set()
     for fn in glob.glob(os.path.join(REPO, "backend/app/*.py")):
-        backend |= set(re.findall(r'"velocity\.([a-z_.]+)"', open(fn, encoding="utf8").read()))
+        backend |= set(re.findall(r'"velocity\.([a-z0-9_.]+)"', open(fn, encoding="utf8").read()))
     return tiles, runnable, backend
 
 

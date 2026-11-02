@@ -446,6 +446,10 @@ async function runGraphBackend(
         const anchor = ev.counts ? Object.keys(ev.counts)[0] : undefined;
         if (anchor) last = { id, anchor };
         pushMsg('info', `${name(id)}: ${rows.toLocaleString()} rows · ${ms.toLocaleString()}ms`, id, name(id));
+        for (const m of ev.messages ?? []) {
+          pushMsg(m.level === 'conv' ? 'warn' : m.level, `${name(id)}: ${m.text}`, id, name(id));
+        }
+        if (ev.messages?.some((m) => m.level === 'error')) tel[id] = { ...tel[id]!, status: 'error', message: ev.messages.find((m) => m.level === 'error')!.text };
       } else if (ev.status === 'error') {
         tel[id] = { ...tel[id]!, status: 'error', progress: 1, message: ev.message };
         pushMsg('error', `${name(id)}: ${ev.message ?? 'failed'}`, id, name(id));

@@ -1,0 +1,7 @@
+"Name","Type","Size","Scale","Source","Description"
+"CustomerID","Int32","4",,"TextInput:",""
+"FirstName","V_String","2147483647",,"TextInput:",""
+"LastName","V_String","2147483647",,"TextInput:",""
+"ZIP","Int32","4",,"TextInput:",""
+"Zip4","Int32","4",,"TextInput:",""
+"Spend","Double","8",,"TextInput:",""

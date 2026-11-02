@@ -356,7 +356,7 @@ CASES = [
     ("finance", "FinanceFV(0.06/12, 10, -200, -500, 1)", 2581.40),
     ("finance", "FinancePV(0.08/12, 12*20, 500, 0, 0)", -59777.15),
     ("finance", "FinanceNPER(0.12/12, -100, -1000, 10000, 1)", 59.6738657),
-    ("finance", "FinanceRate(4*12, -200, 8000, 0, 0)", 0.00770147),
+    ("finance", "FinanceRate(4*12, -200, 8000, 0, 0)", 0.007702),  # Designer, not the exact root
     ("finance", "FinanceNPV(0.1, -10000, 3000, 4200, 6800)", 1188.44),
     ("finance", "FinanceIRR(-70000, 12000, 15000, 18000, 21000, 26000)", 0.086630948),
     ("finance", "FinanceMIRR(0.1, 0.12, -120000, 39000, 30000, 21000, 37000, 46000)", 0.126094),
@@ -376,6 +376,11 @@ CASES = [
     ("finance", "FinanceRate(60, -500, 25000, 0, 0)", 0.00618),
     ("finance", "FinanceRate(12, -1000, 10000, 0, 1)", 0.03503),
     ("finance", "FinanceRate(5, 0, -1000, 1500, 0)", 0.08447),
+    # --- appended after the second run: Alteryx rounds FinanceRate to 6 decimals, and
+    # seven solver shapes fit those five points. These three split all seven apart.
+    ("finance", "FinanceRate(6, -3428, 10000, 0, 1)", 0.436263),
+    ("finance", "FinanceRate(12, -473, 5000, 0, 1)", 0.02394),
+    ("finance", "FinanceRate(48, -1158, 25000, 0, 0)", 0.0389),
 ]
 
 

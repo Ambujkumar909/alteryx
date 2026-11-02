@@ -66,6 +66,8 @@ export interface GraphRunEvent {
   counts?: Record<string, number>;
   ms?: number;
   message?: string;
+  /** Results-window messages a tool wrote (Message, Test, Expect Equal, Dynamic Replace). */
+  messages?: { level: 'info' | 'warn' | 'conv' | 'error'; text: string }[];
   reason?: string;
   done?: boolean;
   nodesRun?: number;

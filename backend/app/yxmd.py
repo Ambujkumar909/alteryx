@@ -24,6 +24,14 @@ TOOL_MAP: dict[str, str] = {
     "FieldInfo": "velocity.fieldinfo",
     "DynamicSelect": "velocity.dynamicselect",
     "DynamicRename": "velocity.dynamicrename",
+    "DynamicReplace": "velocity.dynamicreplace",
+    "Detour": "velocity.detour",
+    "DetourEnd": "velocity.detourend",
+    "Message": "velocity.message",
+    "Test": "velocity.test",
+    "ExpectEqual": "velocity.expectequal",
+    "Throttle": "velocity.throttle",
+    "BlobConvert": "velocity.blobconvert",
     "AlteryxSelect": "velocity.select",
     "Filter": "velocity.filter",
     "Formula": "velocity.formula",
@@ -71,6 +79,8 @@ OUT_ANCHOR = {
     "velocity.unique": {"Unique": "unique", "Duplicate": "dupe", "Dupe": "dupe"},
     "velocity.blockuntildone": {"Output1": "one", "Output2": "two", "Output3": "three",
                                 "1": "one", "2": "two", "3": "three"},
+    "velocity.dynamicreplace": {"Output": "output", "Counts": "counts"},
+    "velocity.detour": {"Left": "left", "Right": "right"},
 }
 IN_ANCHOR = {
     "velocity.join": {"Left": "left", "Right": "right"},
@@ -79,6 +89,9 @@ IN_ANCHOR = {
                              "F": "input", "R": "lookup"},
     # Dynamic Rename: L = the data, R = names / metadata
     "velocity.dynamicrename": {"Targets": "input", "Source": "right", "Left": "input", "Right": "right"},
+    "velocity.dynamicreplace": {"Input": "input", "Expressions": "right"},
+    "velocity.detourend": {"Left": "left", "Right": "right"},
+    "velocity.expectequal": {"Expected": "expected", "Actual": "actual"},
 }
 
 # Fallback anchor for a tool that has NO plain "output"/"input" port. Alteryx
@@ -90,9 +103,12 @@ OUT_DEFAULT = {
     "velocity.join": "join",
     "velocity.unique": "unique",
     "velocity.blockuntildone": "one",
+    "velocity.detour": "left",
 }
 IN_DEFAULT = {
     "velocity.join": "left",
+    "velocity.detourend": "left",
+    "velocity.expectequal": "expected",
 }
 
 # Alteryx Filter simple-mode operator -> Velocity Filter op.
@@ -468,6 +484,49 @@ def _cfg_dynamicrename(c: ET.Element) -> dict:
         cfg["oldCol"] = _txt(rows.find("OldName"))
         cfg["newCol"] = _txt(rows.find("NewName"))
     return cfg
+
+
+def _attr(e: "ET.Element | None", name: str) -> "str | None":
+    return e.get(name) if e is not None else None
+
+
+def _flag(c: ET.Element, tag: str) -> bool:
+    e = c.find(tag)
+    return e is not None and (e.get("value") or _txt(e)).lower() == "true"
+
+
+def _cfg_test(c: ET.Element) -> dict:
+    """One test per line, 'name | #1 | RecCountValue | 3' — the form the config panel edits."""
+    lines = [" | ".join([_txt(t.find("Name")), _txt(t.find("Connection")), _txt(t.find("Type")),
+                         "".join(t.find("Value").itertext()).strip() if t.find("Value") is not None else ""])
+             for t in c.findall("Tests/Test")]
+    return {"tests": "\n".join(lines), "dontReportSubsequent": _flag(c, "DontReportSubsequent")}
+
+
+def _cfg_blobconvert(c: ET.Element) -> dict:
+    to = _flag(c, "ToBlob")
+    d = "to" if to else "from"
+    return {"toBlob": to, "field": _txt(c.find(f"{d}_Field")), "mode": _txt(c.find(f"{d}_Mode")).lower(),
+            "codePage": _txt(c.find(f"{d}_textCodePage")) or "65001"}
+
+
+# Developer tools whose Designer XML maps 1:1 onto Velocity config keys.
+DEV_CFG = {
+    "velocity.dynamicreplace": lambda c: {
+        "nameField": _txt(c.find("Field_FieldName")), "exprField": _txt(c.find("Field_Expression")),
+        "valueField": _txt(c.find("Field_OutputValue")), "valueIsExpression": _flag(c, "ValueIsExpression"),
+        "unmatched": _txt(c.find("Unmatched_Behavior")).lower() or "warn",
+        "typeMode": _txt(c.find("FieldTypeMode")).lower() or "autofield",
+        "outputType": _vtype(_attr(c.find("OutputFieldType"), "type")) or "string"},
+    "velocity.detour": lambda c: {"right": _flag(c, "DetourRight")},
+    "velocity.message": lambda c: {
+        "when": _txt(c.find("When")) or "First", "filter": _txt(c.find("Filter")),
+        "type": _txt(c.find("Type")) or "Message", "priority": _txt(c.find("Priority")) or "Normal",
+        "transient": _flag(c, "Transient"), "expression": _txt(c.find("MessageExpression"))},
+    "velocity.test": _cfg_test,
+    "velocity.throttle": lambda c: {"perMinute": int(_txt(c.find("RecordsPerMinute")) or 60)},
+    "velocity.blobconvert": _cfg_blobconvert,
+}
 
 
 def _cfg_formula(c: ET.Element) -> dict:
@@ -1039,8 +1098,16 @@ def convert(xml_bytes: bytes | str, macros: "dict[str, bytes] | None" = None) ->
                     unresolved.append({"nodeId": nid, "path": hcfg["logoPath"],
                                        "sheet": "", "kind": "image"})
                 continue
+            if re.sub(r"\.yxmc$", "", macro.split("\\")[-1], flags=re.I).lower() == "base64_encoder":
+                # The stock Base64 Encoder macro runs natively (same output, padding quirk included).
+                fmap = "".join(v.itertext()) if (v := c.find("Value[@name='Input.Macro Input']")) is not None else ""
+                m = re.search(r"^Text=(.*)$", fmap, re.M)
+                nodes.append({"id": nid, "toolId": "velocity.base64", "x": nx, "y": ny,
+                              "config": {"field": m.group(1).strip() if m else ""}})
+                tool_of[nid] = "velocity.base64"
+                continue
             label = f"the macro {macro}" if macro else "an embedded macro"
-            body = (macros or {}).get(macro) or (macros or {}).get(macro.split("\\")[-1])
+            body =(macros or {}).get(macro) or (macros or {}).get(macro.split("\\")[-1])
             if body:
                 pending_macros.append((nid, macro, body))
                 nodes.append({"id": nid, "toolId": "velocity.macro",
@@ -1103,7 +1170,8 @@ def convert(xml_bytes: bytes | str, macros: "dict[str, bytes] | None" = None) ->
         # between the same pair collide.
         edges.append({"id": f"e{len(edges)}_{s}_{sa}_{t}_{ta}",
                       "source": s, "target": t, "sourceAnchor": sa, "targetAnchor": ta,
-                      **({"wireless": True} if (conn.get("Wireless") or "").lower() == "true" else {})})
+                      **({"wireless": True} if (conn.get("Wireless") or "").lower() == "true" else {}),
+                      **({"name": conn.get("name")} if conn.get("name") else {})})
 
     # A DISABLED tool container switches off every tool inside it. Alteryx simply
     # does not run those, so importing them as live would make Velocity execute
@@ -1377,6 +1445,8 @@ def _build_config(tool: str, short: str, plugin: str, c: ET.Element, nid: str,
             cfg = {"mode": "formula", "expression": _txt(c.find("Expression"))} if mode == "formula" else                   {"mode": "types", "types": [t for t in _txt(c.find("FieldTypes")).split(",") if t]}
         elif tool == "velocity.dynamicrename":
             cfg = _cfg_dynamicrename(c)
+        elif tool in DEV_CFG:
+            cfg = DEV_CFG[tool](c)
         elif tool == "velocity.formula":
             cfg = _cfg_formula(c)
         elif tool == "velocity.findreplace":

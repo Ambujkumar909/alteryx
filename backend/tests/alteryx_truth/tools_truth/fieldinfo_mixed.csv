@@ -1,0 +1,6 @@
+"Name","Type","Size","Scale","Source","Description"
+"id","Int32","4",,"TextInput:",""
+"name","V_String","2147483647",,"TextInput:",""
+"amount","Double","8",,"TextInput:",""
+"when","Date","10",,"TextInput:",""
+"flag","Bool","1",,"TextInput:",""

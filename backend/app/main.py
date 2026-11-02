@@ -2132,6 +2132,7 @@ def run_graph(req: RunGraphRequest, request: Request):
             # sum of the nodes, not a recompile of every prefix chain.
             overrides: dict[tuple[str, str], str] = {}
             dead: set[str] = set()          # nodes downstream of an error
+            detour = engine_mod.Compiler(wf2, lambda s: s)  # which tools a Detour switches off
             _nerr = [0]
             t_all = time.perf_counter()
             total_rows = 0
@@ -2196,6 +2197,10 @@ def run_graph(req: RunGraphRequest, request: Request):
                     yield json.dumps({"nodeId": nid, "status": "skipped",
                                       "reason": "upstream error"}) + "\n"
                     continue
+                if detour.detoured(nid):
+                    yield json.dumps({"nodeId": nid, "status": "skipped",
+                                      "reason": "detoured (the Detour sends records the other way)"}) + "\n"
+                    continue
                 if cancel_on_error and _nerr[0]:
                     yield json.dumps({"nodeId": nid, "status": "skipped",
                                       "reason": "run cancelled on error (Workflow Configuration)"}) + "\n"
@@ -2243,9 +2248,16 @@ def run_graph(req: RunGraphRequest, request: Request):
                     rows_out = max(counts.values()) if counts else 0
                     total_rows += rows_out
                     nodes_run += 1
+                    msgs = []
+                    if tool in DEV_MSG:
+                        try:
+                            msgs = _dev_messages(c, wf2, nid, overrides, _nerr[0])
+                        except Exception as e:  # noqa: BLE001
+                            msgs = [{"level": "error", "text": str(e)[:500]}]
+                        _nerr[0] += sum(m["level"] == "error" for m in msgs)
                     yield json.dumps({"nodeId": nid, "status": "done",
-                                      "rows": rows_out, "counts": counts,
-                                      "ms": ms}) + "\n"
+                                      "rows": rows_out, "counts": counts, "ms": ms,
+                                      **({"messages": msgs} if msgs else {})}) + "\n"
             run_ms = round((time.perf_counter() - t_all) * 1000, 1)
             security.audit("workflow.run.finished", user,
                            {"name": req.workflow.get("name", ""),
@@ -2258,6 +2270,21 @@ def run_graph(req: RunGraphRequest, request: Request):
             c.close()
 
     return StreamingResponse(gen(), media_type="application/x-ndjson")
+
+
+DEV_MSG = {"velocity.message", "velocity.test", "velocity.expectequal", "velocity.dynamicreplace"}
+
+
+def _dev_messages(c, wf: dict, nid: str, overrides: dict, prior_errors: int) -> list:
+    """Results-window messages of Message / Test / Expect Equal / Dynamic Replace."""
+    from . import devtools
+    token = engine_mod.CONSTANTS.set(engine_mod.constants_of(wf))
+    try:
+        comp = engine_mod.Compiler(wf, lambda s: view_name(s.replace("upload:", "")),
+                                   _make_probe(c), overrides)
+        return devtools.messages(c, comp, nid, prior_errors)
+    finally:
+        engine_mod.CONSTANTS.reset(token)
 
 
 def _descendants(edges: list, nid: str) -> "set[str]":

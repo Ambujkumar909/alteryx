@@ -98,4 +98,35 @@ one = _post_json('/api/run', {'workflow': w.json(), 'nodeId': 'sel',
 S.check(T, 'graph-run count == /api/run count for the same node',
         done.get('sel', {}).get('rows'), one['total'])
 
+# ---- Detour: the switched-off side does not run; Detour End takes the live one ----
+w4 = Wf()
+s4 = w4.src(DS)
+w4.node('velocity.detour', {'right': True}, nid='dt')
+w4.node('velocity.sort', {'keys': [{'column': 'a', 'dir': 'desc'}]}, nid='lside')
+w4.node('velocity.filter', {'mode': 'basic', 'column': 'b', 'op': '==', 'value': 'x'}, nid='rside')
+w4.node('velocity.detourend', {}, nid='de')
+w4.edge(s4, 'dt')
+w4.edge('dt', 'lside', 'left')
+w4.edge('dt', 'rside', 'right')
+w4.edge('lside', 'de', 'output', 'left')
+w4.edge('rside', 'de', 'output', 'right')
+ev4 = run_graph(w4.json())
+S.check(T, 'Detour: the left side is skipped', by_node(ev4, 'skipped').get('lside', {}).get('reason', '')[:8], 'detoured')
+S.check(T, 'Detour End passes the live right side', by_node(ev4, 'done').get('de', {}).get('rows'), 3)
+
+# ---- Message / Test: Results-window messages ride on the done event ----------
+w5 = Wf()
+s5 = w5.src(DS)
+w5.node('velocity.message', {'when': 'Filter', 'filter': '[a] > 3', 'type': 'Warning',
+                             'expression': '"row " + ToString([_RecordNumber_])'}, nid='msg')
+w5.node('velocity.test', {'tests': 'five | #1 | RecCountValue | 5\nsix | #1 | RecCountValue | 6',
+                          'dontReportSubsequent': False}, nid='tst')
+w5.edge(s5, 'msg')
+w5.edge('msg', 'tst')
+done5 = by_node(run_graph(w5.json()), 'done')
+S.check(T, 'Message writes one line per matching row', done5.get('msg', {}).get('messages'),
+        [{'level': 'warn', 'text': 'row 4'}, {'level': 'warn', 'text': 'row 5'}])
+S.check(T, 'Test reports only the failed test, in Designer wording', done5.get('tst', {}).get('messages'),
+        [{'level': 'error', 'text': 'The test "six" failed: ExpectedNumRecords==6, NumRecords(#1)==5'}])
+
 sys.exit(1 if S.summary() else 0)

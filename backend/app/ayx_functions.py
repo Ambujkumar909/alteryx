@@ -1113,7 +1113,22 @@ def _solve(f, guess=0.1):
 
 @_safe
 def fin_rate(n, pmt, pv, fv, when):
-    return _solve(lambda r: (fin_fv(r, n, pmt, pv, when) or 0) - float(fv or 0))
+    """Alteryx bisects [0, 1] until the bracket is 5e-7 wide and rounds the midpoint to
+    6 decimals: the only solver shape that reproduces all 8 Designer results (e.g.
+    0.007702, not the exact 0.0077015). A root outside [0, 1] uses the general solver."""
+    f = lambda r: (fin_fv(r, n, pmt, pv, when) or 0) - float(fv or 0)  # noqa: E731
+    lo, hi = 0.0, 1.0
+    flo = f(lo)
+    if flo * f(hi) > 0:
+        return _solve(f)  # ponytail: Alteryx's answer for roots outside [0,1] is unverified
+    while hi - lo > 5e-7:
+        mid = (lo + hi) / 2
+        fm = f(mid)
+        if (fm < 0) == (flo < 0):
+            lo, flo = mid, fm
+        else:
+            hi = mid
+    return round((lo + hi) / 2, 6)
 
 
 @_safe
@@ -1178,12 +1193,35 @@ def fin_fvschedule(principal, rates):
     return out
 
 
+# ------------------------------------------------------------- developer ---
+
+def blob_encode(text, enc):
+    """Blob Convert 'Put Text Data Into a Blob' (UTF16 = little-endian, no BOM)."""
+    return None if text is None else text.encode(enc or "utf8")
+
+
+def blob_decode(data, enc):
+    return None if data is None else bytes(data).decode(enc or "utf8", errors="replace")
+
+
+def base64_macro(text):
+    """The stock Base64 Encoder macro: base64 of the UTF-8 bytes, but it pads by the
+    CHARACTER count mod 3, so 'Pune ☢' (6 chars, 8 bytes) gets no '=' in Designer."""
+    if text is None:
+        return None
+    import base64
+    body = base64.b64encode(text.encode("utf8")).decode().rstrip("=")
+    return body + {1: "==", 2: "="}.get(len(text) % 3, "")
+
+
 # --------------------------------------------------------------- register ---
 
 V, D, B, I, TS, DT = "VARCHAR", "DOUBLE", "BOOLEAN", "BIGINT", "TIMESTAMP", "DATE"
 DL, VL = "DOUBLE[]", "VARCHAR[]"
 
 UDFS = [
+    ("ayx_encode", blob_encode, [V, V], "BLOB"), ("ayx_decode", blob_decode, ["BLOB", V], V),
+    ("ayx_base64_macro", base64_macro, [V], V),
     ("ayx_getleft", get_left, [V, V], V), ("ayx_getright", get_right, [V, V], V),
     ("ayx_getpart", get_part, [V, V, D], V), ("ayx_getword", get_word, [V, D], V),
     ("ayx_countwords", count_words, [V], I), ("ayx_findnth", find_nth, [V, V, D], I),

@@ -291,10 +291,8 @@ CASES = [
     ("blob_input_file", None, [BLOB_IN(".\\functions_truth.csv"), blob(False, "Blob", "MD5")], None),
     ("blob_input_field", "f\n" + os.path.join(TRUTH, "functions_truth.csv") + "\n",
      [BLOB_IN("", "f"), blob(False, "Blob", "MD5")], None),
-    ("macro_input_template", None, dev("MacroInput", '<UseFileInput value="False" /><Name>Macro Input</Name><Abbrev />'
-     '<ShowFieldMap value="False" /><TextInput><Configuration><NumRows value="2" /><Fields><Field name="a" />'
-     '<Field name="b" /></Fields><Data><r><c>1</c><c>x</c></r><r><c>2</c><c>y</c></r></Data></Configuration>'
-     "</TextInput>"), None),
+    # Macro Input is an Interface tool: Designer will not load it in a plain workflow
+    # (covered through the API in test_dev_io.py instead).
     ("dtn_iso", None, dtn("yyyy-MM-dd"), None),
     ("dtn_long", None, dtn("day, dd Month, yyyy"), None),
     ("dtn_mon", None, dtn("dd-Mon.-yy"), None),
@@ -350,6 +348,8 @@ def _tool_node(tid: int, s: dict, x: int, y: int) -> str:
                 f'<Properties><Configuration>{s["config"]}</Configuration></Properties>'
                 f'<EngineSettings Macro="{s["macro"]}" /></Node>')
     eng = (f'EngineDll="{s["dll"]}" EngineDllEntryPoint="{s["entry"]}"')
+    if s["dll"] == "Macro":  # an HTML plugin backed by a macro (Date Time Now) also names it here
+        eng = f'Macro="{s["entry"]}" ' + eng
     return (f'<Node ToolID="{tid}"><GuiSettings Plugin="{s["plugin"]}"><Position x="{x}" y="{y}" /></GuiSettings>'
             f'<Properties><Configuration>{s["config"]}</Configuration></Properties><EngineSettings {eng} /></Node>')
 

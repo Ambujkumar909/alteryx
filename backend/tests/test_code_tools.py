@@ -45,8 +45,10 @@ S.check("Python", "Alteryx.read / write round-trips the data", [r["c"] for r in 
         [10, 20, 30])
 S.check("Python", "a second output anchor", run(w.json(), "py", "output2"), [{"b": "x"}])
 ev = run_graph(w.json())
-S.check("Python", "print() lands in the Messages panel", ev.get("py", {}).get("messages"),
-        [{"level": "info", "text": "rows 3"}])
+S.check("Python", "Designer's SUCCESS lines and print() land in the Messages panel",
+        [m["text"] for m in ev.get("py", {}).get("messages", [])],
+        ['SUCCESS: reading input data "#1"', "SUCCESS: writing outgoing connection data 1",
+         "SUCCESS: writing outgoing connection data 2", "rows 3"])
 w_bad = Wf()
 w_bad.node("velocity.textinput", DATA, nid="ti")
 w_bad.node("velocity.python", {"script": "raise SystemExit('boom')"}, nid="py")

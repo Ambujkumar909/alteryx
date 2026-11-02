@@ -99,7 +99,9 @@ class Alteryx:
         path = os.path.join(_DIR, "in", key + ".parquet")
         if not os.path.exists(path):
             raise KeyError(f"No incoming connection named {name!r}; have {Alteryx.getIncomingConnectionNames()}")
-        return pd.read_parquet(path)
+        df = pd.read_parquet(path)
+        print(f'SUCCESS: reading input data "{name}"')  # Designer's wording
+        return df
 
     @staticmethod
     def readMetadata(name):
@@ -115,6 +117,7 @@ class Alteryx:
             df = pd.DataFrame(df)
         df.columns = [str(c) for c in df.columns]
         df.to_parquet(os.path.join(_DIR, "out", f"{n}.parquet"), index=False)
+        print(f"SUCCESS: writing outgoing connection data {n}")
 
     @staticmethod
     def help():
@@ -343,7 +346,8 @@ if __name__ == "__main__":
     outs, msgs = run_python("from ayx import Alteryx\ndf = Alteryx.read('#1')\ndf['c'] = df['a'] * 2\n"
                             "Alteryx.write(df, 1)\nprint('done')", {"#1": pa.table({"a": [1, 2]})})
     assert outs[1].column("c").to_pylist() == [2, 4], outs
-    assert msgs == [{"level": "info", "text": "done"}], msgs
+    assert [m["text"] for m in msgs] == ['SUCCESS: reading input data "#1"', "SUCCESS: writing outgoing connection data 1",
+                                       "done"], msgs
     os.environ["VELOCITY_DOWNLOAD_HOSTS"] = "example.com"
     assert "allowlist" in download("http://169.254.169.254/latest")["error"]
     print("codetools self-check ok")

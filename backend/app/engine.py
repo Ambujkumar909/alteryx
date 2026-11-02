@@ -559,9 +559,12 @@ class Compiler:
             maxd = float(cfg.get("maxDistance") or 0)
             ignore0 = " AND _d > 0" if cfg.get("ignore0") else ""
             within = f" AND _d <= {maxd}" if maxd > 0 else ""
-            pairs =(f"SELECT t.*, {usel}, ayx_st_distance(t.{q(tf)}, u.{q(uf)}, {_str_lit(unit_name)}, FALSE) "
-                     f"AS {q(dcol)} FROM ({numbered}) t, ({u_sql}) u")
-            ranked = (f"SELECT *, row_number() OVER (PARTITION BY _t_rn ORDER BY {q(dcol)}) AS \"FindNearestRank\" "
+            pairs = (f"SELECT t.*, {usel}, ayx_st_distance(t.{q(tf)}, u.{q(uf)}, {_str_lit(unit_name)}, FALSE) "
+                     f"AS {q(dcol)}, ayx_st_cardinal(t.{q(tf)}, u.{q(uf)}) AS \"Direction\" "
+                     f"FROM ({numbered}) t, ({u_sql}) u")
+            # Designer's columns end: FindNearestRank (Int16), Distance<Units>, Direction (target -> match)
+            ranked = (f"SELECT * EXCLUDE ({q(dcol)}, \"Direction\"), CAST(row_number() OVER (PARTITION BY _t_rn "
+                      f"ORDER BY {q(dcol)}) AS SMALLINT) AS \"FindNearestRank\", {q(dcol)}, \"Direction\" "
                       f"FROM ({pairs}) p WHERE {q(dcol)} IS NOT NULL"
                       + within.replace("_d", q(dcol)) + ignore0.replace("_d", q(dcol)))
             best = f"SELECT * FROM ({ranked}) r WHERE \"FindNearestRank\" <= {int(cfg.get('howMany') or 1)}"
@@ -666,9 +669,9 @@ class Compiler:
             numbered = f"(SELECT *, row_number() OVER () AS _rn FROM ({inp}) _r) _s"
             if not grp:
                 return f"SELECT {built} FROM {numbered}"
-            # ponytail: Designer emitted group B before A; reverse first appearance is a guess the
-            # 3-group truth case (sp_polybuild_groups) will confirm or correct.
-            return f"SELECT {q(grp)}, {built} FROM {numbered} GROUP BY {q(grp)} ORDER BY min(_rn) DESC"
+            # ponytail: groups come out in first-appearance order. AMP's own order is deterministic
+            # but follows no rule found in three truth runs (A,C,B -> B,A,C; six names tried).
+            return f"SELECT {q(grp)}, {built} FROM {numbered} GROUP BY {q(grp)} ORDER BY min(_rn)"
 
         if tool == "velocity.polysplit":
             how = str(cfg.get("splitTo") or "Point")

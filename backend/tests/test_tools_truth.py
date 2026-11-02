@@ -12,6 +12,7 @@ So a case checks the importer and the engine against Alteryx itself, not against
 anyone's reading of the help pages. Needs only `pip install duckdb tzdata`.
 """
 import csv
+import datetime as dt
 import math
 import os
 import sys
@@ -22,7 +23,7 @@ sys.path.insert(0, os.path.join(HERE, ".."))
 import duckdb  # noqa: E402
 
 from app import ayx_functions, yxmd  # noqa: E402
-from app import devtools  # noqa: E402
+from app import devtools, engine  # noqa: E402
 from app.engine import Compiler, compile_workflow, q  # noqa: E402
 from app.udfs import register_udfs  # noqa: E402
 
@@ -55,6 +56,74 @@ def replace(value_is_expr: bool, unmatched: str, mode: str, **kw) -> dict:
                '<OutputFieldType type="V_String" size="254" scale="0" />', **kw)
 
 
+SPAT = "AlteryxSpatialPluginsEngine.dll"
+
+
+def sp(name: str, config: str, **kw) -> dict:
+    return tool(f"AlteryxSpatialPluginsGui.{name}.{name}", f"Alteryx{name}", config, dll=SPAT, **kw)
+
+
+def points(x: str = "lon", y: str = "lat", mode: str = "Double") -> dict:
+    return sp("CreatePoints", f'<Fields fieldX="{x}" fieldY="{y}" /><Mode>{mode}</Mode>')
+
+
+def polybuild(how: str = "SequencePolygon", seq: str = "seq") -> dict:
+    return sp("PolyBuild", f'<SpatialObj field="Centroid" /><GroupField field="grp" /><BuildType>{how}</BuildType>'
+                           f'<SequenceField field="{seq}" />')
+
+
+def select_rename(old: str, new: str, *more: str) -> dict:
+    pairs = [(old, new)] + list(zip(more[::2], more[1::2]))
+    return tool("AlteryxBasePluginsGui.AlteryxSelect.AlteryxSelect", "AlteryxSelect",
+                '<OrderChanged value="False" /><CommaDecimal value="False" /><SelectFields>'
+                + "".join(f'<SelectField field="{o}" selected="True" rename="{n}" />' for o, n in pairs)
+                + '<SelectField field="*Unknown" selected="True" /></SelectFields>')
+
+
+def trade(radii: str) -> dict:
+    return sp("TradeArea", '<SpatialObj field="Centroid" includeOut="True" /><Units units="Miles" noOverlap="False" />'
+              f'<Radius_FromField value="False" /><Radii>{radii}</Radii>')
+
+
+def process(action: str) -> list:
+    """Two overlapping 10-mile trade areas in one record, then Spatial Process."""
+    return [points("slon", "slat"), trade("10"), select_rename("Centroid", "C2", "SpatialObject_TradeArea", "T2",
+                                                               "RadiusSize", "R2"),
+            points(), trade("10"),
+            sp("SpatialProcess", '<SpatialObjFields field1="SpatialObject_TradeArea" field2="T2" />'
+                                 f'<Action action="{action}" noEmpty="False" />')]
+
+
+def distance(units: str) -> dict:
+    return sp("Distance", '<OutputDistance value="True" /><ReturnNearest value="False" /><DistToInsideEdge value="False" />'
+              '<OutputDriveTimeAndDistance value="False" /><SpatialObjSource>Centroid</SpatialObjSource>'
+              '<SpatialObjDest>Store</SpatialObjDest><DriveTimeDataSet>Latest</DriveTimeDataSet>'
+              '<AllowReverseRoute value="True" /><MaxDriveTime value="30" /><DriveDistanceOnly value="False" />'
+              '<OutputCardinalDirection value="True" /><OutputDirectionDegrees value="True" />'
+              f'<IsMetric value="{units == "Kilometers"}" /><OutputUnits>{units}</OutputUnits>')
+
+
+INFO_ALL = "".join(f'<Item name="{i}" />' for i in ("AreaMi", "AreaKm", "LengthMi", "LengthKm", "NumParts", "NumPoints",
+                                                    "ObjType", "CentroidXY", "CentroidObj", "RectXY", "RectPolygon",
+                                                    "RectObj", "EndPointsXY", "EndPointsObj"))
+
+
+def info(field: str) -> dict:
+    return sp("SpatialInfo", f'<SpatialObj field="{field}" /><SelectedItems>{INFO_ALL}</SelectedItems>')
+
+
+def BLOB_IN(path: str, field: str = "") -> dict:  # noqa: N802
+    return dev("BlobInput", f"<FileName>{escape(path)}</FileName><ModifyMethod>Path</ModifyMethod>"
+               f"<ModifyFilename_Field>{field}</ModifyFilename_Field>"
+               '<ModifyFilename_StopOnError value="True" /><SplitBlobs value="False" />')
+
+
+def dtn(fmt: str) -> dict:
+    return {"plugin": "DateTimeNow", "dll": "Macro", "entry": "DateTimeNow\\Supporting_Macros\\DTNEngine.yxmc",
+            "config": f'<Value name="Language">English</Value><Value name="OutputFormat">{escape(fmt)}</Value>',
+            "out": "DTN"}
+
+
 def message(when: str, kind: str, expr: str, flt: str = "") -> dict:
     return dev("Message", f"<When>{when}</When><Filter>{escape(flt)}</Filter><Type>{kind}</Type>"
                f"<Priority>Normal</Priority><Transient>False</Transient>"
@@ -82,6 +151,20 @@ B64 = "msg,n\nWriting Macros is fun!,1\nab,2\nabc,3\nPune ☢,4\n"
 BLOB = "name,h,b\nPune,48656C6C6F,SGVsbG8=\nDelhi ☢,414243,QUJD\n"
 EXP_E = "x,y,z\n1,a,2.5\n2,b,3.5\n"
 EXP_A = "x,z,y\n1,2.5,A\n2,3.0,b\n3,1,c\n"
+PTS = "id,lon,lat\n1,-105.27,40.015\n2,-104.99,39.74\n3,-105.08,40.58\n4,73.8567,18.5204\n"
+MPTS = PTS + "5,-105.25,40.05\n6,73.87,18.55\n"
+POLY = ("grp,seq,lon,lat\nA,1,-105.30,40.00\nA,2,-105.20,40.00\nA,3,-105.20,40.10\nA,4,-105.30,40.10\n"
+        "B,1,73.80,18.50\nB,2,73.95,18.50\nB,3,73.90,18.62\n")
+PAIRS = ("id,lon,lat,slon,slat\n1,-105.27,40.015,-104.99,39.74\n2,73.8567,18.5204,72.8777,19.076\n"
+         "3,-74.006,40.7128,-0.1278,51.5074\n4,151.2093,-33.8688,-58.3816,-34.6037\n")
+NEARBY = "id,lon,lat,slon,slat\n1,-105.27,40.015,-105.10,40.17\n"
+POLY_A = "grp,seq,lon,lat\nA,1,-105.30,40.00\nA,2,-105.20,40.00\nA,3,-105.20,40.10\nA,4,-105.30,40.10\n"
+STORES = "store,lon,lat\nS1,-105.0,39.9\nS2,73.0,19.0\nS3,-105.2,40.3\n"
+TRADE = sp("TradeArea", '<SpatialObj field="Centroid" includeOut="True" /><Units units="Miles" noOverlap="False" />'
+            '<Radius_FromField value="False" /><Radii>1,3</Radii>')
+NEAR = ('<Target SpatialObj="Centroid" /><Universe SpatialObj="Centroid" /><HowMany value="{n}" />'
+        '<MaxDistance value="{d}" /><MaxDistanceUnits>Miles</MaxDistanceUnits><Ignore0 value="False" />'
+        '<DriveTimeDataSet>Latest</DriveTimeDataSet>')
 FIRST = "Field1,Field2,Field3,Field4,Field5\nAddress,City,ZIP,,\n3825 Iris Ave,Boulder,80301,x,y\n"
 
 # (case name, Text Input csv, tool, optional right-input csv)
@@ -152,6 +235,72 @@ CASES = [
      '</Tests><DontReportSubsequent value="False" />', out=None, conn="#1"), None),
     ("expect_equal", EXP_E, dev("ExpectEqual", "", out=None), EXP_A),
     ("expect_equal_types", "f,g\n1,x\n", dev("ExpectEqual", "", out=None), "f,g\nx,x\n"),
+    # --- Spatial tools + Date Time Now (batch 3). sp_* cases are written as .yxdb.
+    ("sp_createpoints", PTS, points(), None),
+    ("sp_createpoints_int", "id,x,y\n1,-105270000,40015000\n2,73856700,18520400\n", points("x", "y", "Int"), None),
+    ("sp_info_points", PTS, [points(), info("Centroid")], None),
+    ("sp_polybuild", POLY, [points(), polybuild()], None),
+    ("sp_polybuild_line", POLY, [points(), polybuild("SequencePolyline")], None),
+    ("sp_polybuild_hull", POLY, [points(), polybuild("ConvexHull")], None),
+    ("sp_info_poly", POLY, [points(), polybuild(), info("SpatialObj_Built")], None),
+    ("sp_polysplit_point", POLY, [points(), polybuild(), sp("PolySplit", '<SpatialObj field="SpatialObj_Built" />'
+                                                         '<SplitTo type="Point" />')], None),
+    ("sp_polysplit_regions", POLY, [points(), polybuild(), sp("PolySplit", '<SpatialObj field="SpatialObj_Built" />'
+                                                           '<SplitTo type="RegionsWithHoles" />')], None),
+    ("sp_distance_mi", PAIRS, [points("slon", "slat"), select_rename("Centroid", "Store"), points(), distance("Miles")], None),
+    ("sp_distance_km", PAIRS, [points("slon", "slat"), select_rename("Centroid", "Store"), points(), distance("Kilometers")], None),
+    ("sp_buffer_point", PTS, [points(), sp("Buffer", "<SpatialObjectField>Centroid</SpatialObjectField>"
+                                           '<IncludeSourceInOutput value="True" /><GeneralizeToOnePercent value="False" />'
+                                           "<BufferSizeSource>SpecificValue</BufferSizeSource>"
+                                           "<BufferSizeSpecificValue>1</BufferSizeSpecificValue><Units>Miles</Units>")], None),
+    ("sp_buffer_poly", POLY, [points(), polybuild(), sp("Buffer", "<SpatialObjectField>SpatialObj_Built</SpatialObjectField>"
+                                                        '<IncludeSourceInOutput value="False" /><GeneralizeToOnePercent value="False" />'
+                                                        "<BufferSizeSource>SpecificValue</BufferSizeSource>"
+                                                        "<BufferSizeSpecificValue>0.5</BufferSizeSpecificValue>"
+                                                        "<Units>Kilometers</Units>")], None),
+    ("sp_tradearea", PTS, [points(), TRADE], None),
+    ("sp_generalize", PTS, [points(), TRADE, sp("Generalize", "<SpatialObjectField>SpatialObject_TradeArea</SpatialObjectField>"
+                                                '<IncludeSourceInOutput value="True" /><Threshold>.2</Threshold>'
+                                                '<Units>Miles</Units><Layerwise value="True" />')], None),
+    ("sp_smooth", POLY, [points(), polybuild(), sp("Smooth", "<SpatialObjectField>SpatialObj_Built</SpatialObjectField>"
+                                                   '<IncludeSourceInOutput value="True" /><Passes>2</Passes>'
+                                                   "<MaximumRadius>1</MaximumRadius><Units>Miles</Units>"
+                                                   '<PostGeneralize value="False" /><PostGenerlizePercent>1</PostGenerlizePercent>'
+                                                   '<Layerwise value="True" />')], None),
+    ("sp_makegrid", POLY_A, [points(), polybuild(), sp("MakeGrid", "<SpatialObjIn>SpatialObj_Built</SpatialObjIn>"
+                                                     '<GridSize value="2" /><Units>Miles</Units>'
+                                                     '<GridPerObject value="False" />')], None),
+    ("sp_makegrid_each", POLY, [points(), polybuild(), sp("MakeGrid", "<SpatialObjIn>SpatialObj_Built</SpatialObjIn>"
+                                                          '<GridSize value="3" /><Units>Kilometers</Units>'
+                                                          '<GridPerObject value="True" /><ClipToPoly value="True" />')], None),
+    ("sp_spatialmatch", MPTS, [points(), sp("SpatialMatch", '<Target SpatialObj="Centroid" /><Universe SpatialObj='
+                                            '"SpatialObj_Built" /><Method method="Within" />', out="Matched",
+                                            right=(POLY, [points(), polybuild()]))], None),
+    ("sp_spatialmatch_unmatched", MPTS, [points(), sp("SpatialMatch", '<Target SpatialObj="Centroid" /><Universe SpatialObj='
+                                                      '"SpatialObj_Built" /><Method method="Within" />', out="Unmatched",
+                                                      right=(POLY, [points(), polybuild()]))], None),
+    ("sp_findnearest", MPTS, [points(), sp("FindNearest", NEAR.format(n=2, d=3000), out="Matched",
+                                           right=(STORES, [points()]))], None),
+    ("sp_findnearest_unmatched", MPTS, [points(), sp("FindNearest", NEAR.format(n=1, d=20), out="Unmatched",
+                                                     right=(STORES, [points()]))], None),
+    ("sp_process_combine", NEARBY, process("Combine"), None),
+    ("sp_process_intersection", NEARBY, process("Intersection"), None),
+    ("sp_process_inverse", NEARBY, process("InverseIntersection"), None),
+    ("sp_process_cut1_from2", NEARBY, process("Cut1_From2"), None),
+    ("sp_process_cut2_from1", NEARBY, process("Cut2_From1"), None),
+    ("blob_input_file", None, [BLOB_IN(".\\functions_truth.csv"), blob(False, "Blob", "MD5")], None),
+    ("blob_input_field", "f\n" + os.path.join(TRUTH, "functions_truth.csv") + "\n",
+     [BLOB_IN("", "f"), blob(False, "Blob", "MD5")], None),
+    ("macro_input_template", None, dev("MacroInput", '<UseFileInput value="False" /><Name>Macro Input</Name><Abbrev />'
+     '<ShowFieldMap value="False" /><TextInput><Configuration><NumRows value="2" /><Fields><Field name="a" />'
+     '<Field name="b" /></Fields><Data><r><c>1</c><c>x</c></r><r><c>2</c><c>y</c></r></Data></Configuration>'
+     "</TextInput>"), None),
+    ("dtn_iso", None, dtn("yyyy-MM-dd"), None),
+    ("dtn_long", None, dtn("day, dd Month, yyyy"), None),
+    ("dtn_mon", None, dtn("dd-Mon.-yy"), None),
+    ("dtn_us_time", None, dtn("MM/dd/yyyy hh:mm:ss"), None),
+    ("dtn_clock", None, dtn("HH:mm:ss"), None),
+    ("dtn_dy", None, dtn("dy., Month dd, yyyy"), None),
 ]
 
 # What Designer printed in the Results window for each case (tools_truth run, 2026-11-02).
@@ -172,7 +321,8 @@ MESSAGES = {
 
 # Input anchor names Designer uses per tool (main, right).
 ANCHORS = {"AlteryxDynamicRename": ("Targets", "Source"), "AlteryxDynamicReplace": ("Input", "Expressions"),
-           "AlteryxExpectEqual": ("Expected", "Actual"), "macro": ("Macro Input", "")}
+           "AlteryxExpectEqual": ("Expected", "Actual"), "macro": ("Macro Input", ""),
+           "AlteryxSpatialMatch": ("Targets", "Universe"), "AlteryxFindNearest": ("Targets", "Universe")}
 
 
 def _chain(t) -> list:
@@ -194,37 +344,60 @@ def _text_input(tid: int, csv_text: str, x: int, y: int) -> str:
             f'<EngineSettings EngineDll="{BASE}" EngineDllEntryPoint="AlteryxTextInput" /></Node>')
 
 
+def _tool_node(tid: int, s: dict, x: int, y: int) -> str:
+    if "macro" in s:
+        return (f'<Node ToolID="{tid}"><GuiSettings><Position x="{x}" y="{y}" /></GuiSettings>'
+                f'<Properties><Configuration>{s["config"]}</Configuration></Properties>'
+                f'<EngineSettings Macro="{s["macro"]}" /></Node>')
+    eng = (f'EngineDll="{s["dll"]}" EngineDllEntryPoint="{s["entry"]}"')
+    return (f'<Node ToolID="{tid}"><GuiSettings Plugin="{s["plugin"]}"><Position x="{x}" y="{y}" /></GuiSettings>'
+            f'<Properties><Configuration>{s["config"]}</Configuration></Properties><EngineSettings {eng} /></Node>')
+
+
+def out_path(name: str) -> str:
+    """Spatial cases go to .yxdb: CSV cannot carry a SpatialObj."""
+    return os.path.join(OUT_DIR, f"{name}.{'yxdb' if name.startswith('sp_') else 'csv'}")
+
+
 def make_truth() -> None:
     nodes, conns = [], []
     for k, (name, data, t, right) in enumerate(CASES):
         base, y = 100 * (k + 1), 60 + 120 * k
         src, out, rsrc = base + 1, base + 3, base + 4
-        nodes.append(_text_input(src, data, 50, y))
-        prev, prev_anchor = src, "Output"
+        prev, prev_anchor = None, None
+        if data is not None:
+            nodes.append(_text_input(src, data, 50, y))
+            prev, prev_anchor = src, "Output"
         for j, s in enumerate(_chain(t)):
             mid = base + 2 if j == 0 else base + 4 + j
-            if "macro" in s:
-                nodes.append(f'<Node ToolID="{mid}"><GuiSettings><Position x="{200 + 60 * j}" y="{y}" /></GuiSettings>'
-                             f'<Properties><Configuration>{s["config"]}</Configuration></Properties>'
-                             f'<EngineSettings Macro="{s["macro"]}" /></Node>')
-            else:
-                nodes.append(f'<Node ToolID="{mid}"><GuiSettings Plugin="{s["plugin"]}"><Position x="{200 + 60 * j}" '
-                             f'y="{y}" /></GuiSettings><Properties><Configuration>{s["config"]}</Configuration>'
-                             f'</Properties><EngineSettings EngineDll="{s["dll"]}" '
-                             f'EngineDllEntryPoint="{s["entry"]}" /></Node>')
+            nodes.append(_tool_node(mid, s, 200 + 60 * j, y))
             main_in, right_in = ANCHORS.get("macro" if "macro" in s else s["entry"], ("Input", "Right"))
-            conns.append((prev, prev_anchor, mid, main_in, s.get("conn")))
+            if prev is not None:
+                conns.append((prev, prev_anchor, mid, main_in, s.get("conn")))
             if right and j == 0:
                 nodes.append(_text_input(rsrc, right, 50, y + 60))
                 conns.append((rsrc, "Output", mid, right_in, None))
+            if "right" in s:  # this step's right input is its own little chain
+                rdata, rchain = s["right"]
+                rp, ra = base + 50, "Output"
+                nodes.append(_text_input(rp, rdata, 50, y + 60))
+                for i, r in enumerate(rchain):
+                    nodes.append(_tool_node(base + 51 + i, r, 120 + 60 * i, y + 60))
+                    conns.append((rp, ra, base + 51 + i, "Input", None))
+                    rp, ra = base + 51 + i, r.get("out", "Output")
+                conns.append((rp, ra, mid, right_in, None))
             prev, prev_anchor = mid, s.get("out", "Output")
         if prev_anchor is None:
             continue
+        if name.startswith("sp_"):
+            fmt = f'<File FileFormat="19">.\\tools_truth\\{name}.yxdb</File><FormatSpecificOptions />'
+        else:
+            fmt = (f'<File FileFormat="0">.\\tools_truth\\{name}.csv</File><FormatSpecificOptions>'
+                   f"<Delimeter>,</Delimeter><ForceQuotes>True</ForceQuotes><HeaderRow>True</HeaderRow>"
+                   f"<CodePage>65001</CodePage></FormatSpecificOptions>")
         nodes.append(f'<Node ToolID="{out}"><GuiSettings Plugin="AlteryxBasePluginsGui.DbFileOutput.DbFileOutput">'
-                     f'<Position x="450" y="{y}" /></GuiSettings><Properties><Configuration>'
-                     f'<File FileFormat="0">.\\tools_truth\\{name}.csv</File><FormatSpecificOptions>'
-                     f"<Delimeter>,</Delimeter><ForceQuotes>True</ForceQuotes><HeaderRow>True</HeaderRow>"
-                     f"<CodePage>65001</CodePage></FormatSpecificOptions></Configuration></Properties>"
+                     f'<Position x="450" y="{y}" /></GuiSettings><Properties><Configuration>{fmt}'
+                     f"</Configuration></Properties>"
                      f'<EngineSettings EngineDll="{BASE}" EngineDllEntryPoint="AlteryxDbFileOutput" /></Node>')
         conns.append((prev, prev_anchor, out, "Input", None))
     xml = ('<?xml version="1.0"?>\n<AlteryxDocument yxmdVer="2025.1" RunE2="T"><Nodes>' + "".join(nodes)
@@ -252,7 +425,25 @@ def _probe(con):
     return probe
 
 
-def _same(a: str, b) -> bool:
+def _same_geom(a: str, b) -> "str | None":
+    """None when two GeoJSON objects agree to ~1 m, else how far apart they are."""
+    from app import spatial
+    ga, gb = spatial.load(a), spatial.load(b) if b else None
+    if gb is None or ga.geom_type.replace("Multi", "") != gb.geom_type.replace("Multi", ""):
+        return f"type {ga.geom_type} vs {gb.geom_type if gb else None}"
+    h = ga.hausdorff_distance(gb)
+    return None if h < 1e-5 else f"hausdorff {h:.2e} deg, area {gb.area / ga.area if ga.area else 0:.6f}x"
+
+
+def _same(a, b) -> bool:
+    if not isinstance(a, str):  # .yxdb truth: typed values
+        if a is None or b is None:
+            return a is None and b is None
+        if isinstance(a, (int, float)) and not isinstance(a, bool):
+            return math.isclose(float(a), float(b), rel_tol=1e-9, abs_tol=1e-9)
+        a = str(a)
+    if a.startswith('{ "type"') or a.startswith('{"type"'):
+        return _same_geom(a, b) is None
     if b is None:
         return a == ""
     if isinstance(b, bool):
@@ -274,19 +465,33 @@ def check() -> int:
     outs = {os.path.splitext(os.path.basename(str(n["config"].get("originalPath") or n["config"].get("path"))))[0]: n
             for n in wf["nodes"] if n["toolId"] == "velocity.output"}
     probe = _probe(con)
+    # Blob Input reads uploaded files in Velocity; here the 'upload' is this folder.
+    engine.BLOB_FILES = lambda src: [(f, os.path.join(TRUTH, f).replace("\\", "/")) for f in os.listdir(TRUTH)
+                                     if os.path.isfile(os.path.join(TRUTH, f))]
+    for n in wf["nodes"]:
+        if n["toolId"] == "velocity.blobinput":
+            n["config"]["source"] = "truth"
     fails, ran, missing = [], 0, []
     for name, _d, t, _r in CASES:
         if not _has_output(t):
             continue  # judged from Designer's Results messages, not a CSV
-        path = os.path.join(OUT_DIR, f"{name}.csv")
+        path = out_path(name)
         if not os.path.exists(path):
             missing.append(name)
             continue
         ran += 1
-        want = list(csv.reader(open(path, encoding="utf-8-sig")))
+        if path.endswith(".yxdb"):
+            fields, rows = yxdb.read(path)
+            want = [[f["name"] for f in fields]] + [list(r) for r in rows]
+        else:
+            want = list(csv.reader(open(path, encoding="utf-8-sig")))
         try:
             node = outs[name]
             sql = compile_workflow(wf, node["id"], "output", lambda s: s, probe=probe)
+            if name.startswith("dtn_"):  # 'now' is when Designer wrote the file (either side of a second tick)
+                t0 = dt.datetime.fromtimestamp(os.path.getmtime(path)).replace(microsecond=0)
+                alts = [sql.replace("now()", f"TIMESTAMP '{t0 - dt.timedelta(seconds=s)}'") for s in range(3)]
+                sql = next((a for a in alts if str(con.execute(a).fetchone()[0]) == want[1][0]), alts[0])
             keep = [c for c, t in zip(con.sql(sql).columns, con.sql(sql).types) if str(t) != "BLOB"]
             rel = con.execute(f"SELECT {', '.join(q(c) for c in keep)} FROM ({sql}) _o")  # CSV omits Blob fields
             head = [d[0] for d in rel.description]
@@ -304,7 +509,8 @@ def check() -> int:
                     for j, (w, g) in enumerate(zip(wr, gr)) if not _same(w, g)), None)
         if bad:
             i, j, w, g = bad
-            fails.append((name, f"row {i} [{head[j]}]: velocity {g!r} alteryx {w!r}"))
+            why = _same_geom(w, g) if isinstance(w, str) and w.startswith("{") else None
+            fails.append((name, f"row {i} [{head[j]}]: " + (why or f"velocity {g!r} alteryx {w!r}")))
     # Message / Test / Expect Equal / Dynamic Replace: Designer's Results messages, word for word.
     ids = {name: str(100 * (k + 1) + 2) for k, (name, *_r) in enumerate(CASES)}
     for name, want_msgs in MESSAGES.items():

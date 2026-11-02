@@ -62,7 +62,7 @@ T = 'Degradation'
 
 unknown_wf = doc(
     node('1', f'{P}.DbFileInput.DbFileInput', '<File>c:\\a.csv</File>'),
-    node('2', 'AlteryxSpatialPluginsGui.Trade Area.TradeArea', '<Whatever>1</Whatever>'),
+    node('2', 'AlteryxSpatialPluginsGui.ReportMap.ReportMap', '<Whatever>1</Whatever>'),
     node('3', f'{P}.Filter.Filter', FILTER_CFG),
     connections=conn('1', '2') + conn('2', '3'))
 r_unknown = yxmd.convert(unknown_wf)
@@ -72,13 +72,13 @@ S.run(T, 'an unknown plugin is KEPT, not dropped', lambda: len(r_unknown['nodes'
 S.run(T, 'unknown plugin becomes a placeholder', lambda:
       ids(r_unknown)['2'], 'velocity.placeholder')
 S.run(T, 'placeholder records the original tool name', lambda:
-      [n['config']['originalTool'] for n in r_unknown['nodes'] if n['id'] == '2'], ['TradeArea'])
+      [n['config']['originalTool'] for n in r_unknown['nodes'] if n['id'] == '2'], ['ReportMap'])
 S.run(T, 'BOTH edges through the placeholder survive', lambda: len(r_unknown['edges']), 2,
       'the chain 1->2->3 must stay connected')
 S.run(T, 'the unsupported tool is reported in issues', lambda:
-      any('TradeArea' in i for i in r_unknown['issues']), True)
+      any('ReportMap' in i for i in r_unknown['issues']), True)
 S.run(T, 'it is listed in placeholders[] for the UI', lambda:
-      r_unknown['placeholders'], [{'nodeId': '2', 'originalTool': 'TradeArea'}])
+      r_unknown['placeholders'], [{'nodeId': '2', 'originalTool': 'ReportMap'}])
 S.run(T, 'the SUPPORTED tools still convert normally', lambda:
       [ids(r_unknown)['1'], ids(r_unknown)['3']],
       ['velocity.input', 'velocity.filter'])

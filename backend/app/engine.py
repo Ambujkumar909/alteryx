@@ -262,7 +262,13 @@ def _dollar_to_backslash(s: str) -> str:
     return re.sub(r"\$(\d+)", r"\\\1", str(s))
 
 
+SPATIAL_TOOLS = {"velocity.createpoints", "velocity.distance", "velocity.spatialinfo", "velocity.buffer",
+                 "velocity.tradearea", "velocity.polybuild", "velocity.polysplit", "velocity.spatialmatch",
+                 "velocity.findnearest", "velocity.generalize", "velocity.smooth", "velocity.makegrid",
+                 "velocity.spatialprocess"}
+
 _ALTERYX_FMT_TOK = {
+    "Month": "%B", "Mon": "%b", "day": "%A", "dy": "%a",
     "yyyy": "%Y", "yy": "%y", "MM": "%m", "dd": "%d", "HH": "%H", "hh": "%I",
     "mm": "%M", "ss": "%S", "ffff": "%f", "fff": "%f", "ff": "%f", "tt": "%p",
     "M": "%m", "d": "%d", "H": "%H", "h": "%I", "s": "%S", "y": "%y",
@@ -335,6 +341,12 @@ def DATASET_NAME(source: str) -> str:      # noqa: N802 - replaced by the app
     Dynamic Input adds. The app installs the real lookup at import; on its own the
     engine has no catalogue, so the id stands in."""
     return ""
+
+
+def BLOB_FILES(source: str) -> "list[tuple[str, str]]":      # noqa: N802 - replaced by the app
+    """[(file name, server path)] of an uploaded file bundle, for Blob Input. The app
+    installs the real lookup (access is checked with the workflow's other sources)."""
+    return []
 
 
 class Compiler:
@@ -503,6 +515,168 @@ class Compiler:
                 dead.append(self.detoured(e["source"], depth + 1))
         return all(dead) if tool == "velocity.detourend" else any(dead)
 
+    def _spatial(self, node_id: str, anchor: str, tool: str, cfg: dict) -> str:
+        """The Spatial tools. Objects are GeoJSON text; the maths is in spatial.py (ayx_st_*)."""
+        units = str(cfg.get("units") or "Miles")
+        ul = _str_lit(units)
+
+        def keep_source(fld: str, new: str, expr: str, inp: str) -> str:
+            body = f"SELECT *, {expr} AS {q(new)} FROM ({inp}) _s"
+            return body if cfg.get("includeSource", True) else f"SELECT * EXCLUDE ({q(fld)}) FROM ({body}) _k"
+
+        if tool == "velocity.createpoints":
+            x, y = cfg.get("x") or cfg.get("lng"), cfg.get("y") or cfg.get("lat")
+            if not x or not y:
+                raise CompileError("Create Points: choose the X (longitude) and Y (latitude) fields")
+            if x == y:
+                raise CompileError("Different fields must be specified for X and Y.")
+            div = " / 1000000.0" if str(cfg.get("mode") or "").lower() == "int" else ""
+            return (f"SELECT *, ayx_st_point(TRY_CAST({q(x)} AS DOUBLE){div}, TRY_CAST({q(y)} AS DOUBLE){div}) "
+                    f"AS \"Centroid\" FROM ({self.one_input(node_id)}) _s")
+
+        if tool in ("velocity.spatialmatch", "velocity.findnearest"):
+            tins, uins = self.inputs(node_id, "target") or self.inputs(node_id, "input"), self.inputs(node_id, "universe")
+            if not tins or not uins:
+                raise CompileError("Connect both the Target (T) and Universe (U) inputs")
+            t_sql, u_sql = self.sql_for(*tins[0]), self.sql_for(*uins[0])
+            tf, uf = cfg.get("targetField") or "SpatialObj", cfg.get("universeField") or "SpatialObj"
+            tcols = [m["name"] for m in self.probe(t_sql)] if self.probe else []
+            ucols = [m["name"] for m in self.probe(u_sql)] if self.probe else []
+            tl = {c.lower() for c in tcols}
+            # A Universe field whose name the Target already has comes through as Universe_<name>.
+            usel = ", ".join(f"u.{q(c)} AS {q('Universe_' + c if c.lower() in tl else c)}" for c in ucols) or "u.*"
+            numbered = f"SELECT *, row_number() OVER () AS _t_rn FROM ({t_sql}) _a"
+            if tool == "velocity.spatialmatch":
+                hit = f"ayx_st_match(t.{q(tf)}, u.{q(uf)}, {_str_lit(cfg.get('method') or 'Intersects')})"
+                # ponytail: every Target x Universe pair is tested; add a bounding-box index for big layers
+                if anchor == "unmatched":
+                    return (f"SELECT * EXCLUDE (_t_rn) FROM ({numbered}) t WHERE NOT EXISTS (SELECT 1 FROM ({u_sql}) u "
+                            f"WHERE COALESCE({hit}, FALSE))")
+                return (f"SELECT t.* EXCLUDE (_t_rn), {usel} FROM ({numbered}) t, ({u_sql}) u "
+                        f"WHERE COALESCE({hit}, FALSE) ORDER BY t._t_rn")
+            unit_name = "Kilometers" if units.lower().startswith("k") else "Miles"
+            dcol = f"Distance{unit_name}"
+            maxd = float(cfg.get("maxDistance") or 0)
+            ignore0 = " AND _d > 0" if cfg.get("ignore0") else ""
+            within = f" AND _d <= {maxd}" if maxd > 0 else ""
+            pairs =(f"SELECT t.*, {usel}, ayx_st_distance(t.{q(tf)}, u.{q(uf)}, {_str_lit(unit_name)}, FALSE) "
+                     f"AS {q(dcol)} FROM ({numbered}) t, ({u_sql}) u")
+            ranked = (f"SELECT *, row_number() OVER (PARTITION BY _t_rn ORDER BY {q(dcol)}) AS \"FindNearestRank\" "
+                      f"FROM ({pairs}) p WHERE {q(dcol)} IS NOT NULL"
+                      + within.replace("_d", q(dcol)) + ignore0.replace("_d", q(dcol)))
+            best = f"SELECT * FROM ({ranked}) r WHERE \"FindNearestRank\" <= {int(cfg.get('howMany') or 1)}"
+            if anchor == "unmatched":
+                return (f"SELECT * EXCLUDE (_t_rn) FROM ({numbered}) t WHERE _t_rn NOT IN "
+                        f"(SELECT _t_rn FROM ({best}) b)")
+            return f"SELECT * EXCLUDE (_t_rn) FROM ({best}) b ORDER BY _t_rn, \"FindNearestRank\""
+
+        inp = self.one_input(node_id)
+        fld = cfg.get("field") or "SpatialObj"
+        g = q(fld)
+
+        if tool == "velocity.spatialprocess":
+            f1, f2, action = cfg.get("field1") or "", cfg.get("field2") or "", cfg.get("action") or "Combine"
+            if not f1 or not f2 or f1 == f2:
+                raise CompileError("Different fields must be specified for field1 and field2.")
+            body = (f"SELECT *, ayx_st_process({q(f1)}, {q(f2)}, {_str_lit(action)}) AS \"SpatialObj_Process\" "
+                    f"FROM ({inp}) _s")
+            return f"SELECT * FROM ({body}) _p WHERE \"SpatialObj_Process\" IS NOT NULL" if cfg.get("noEmpty") else body
+
+        if tool == "velocity.distance":
+            src, dst = cfg.get("source") or "", cfg.get("dest") or ""
+            if not src or not dst:
+                raise CompileError("Distance: choose the Source and Destination spatial fields")
+            if src == dst:
+                raise CompileError(f"Tool configured to compute the distance between {src} and itself.")
+            unit_name = {"k": "Kilometers", "m": "Meters" if units.lower().startswith("me") else "Miles",
+                         "f": "Feet"}.get(units[:1].lower(), "Miles")
+            cols = []
+            if cfg.get("outputDistance", True):
+                cols.append(f"ayx_st_distance({q(src)}, {q(dst)}, {_str_lit(unit_name)}, "
+                            f"{'TRUE' if cfg.get('insideEdge') else 'FALSE'}) AS {q('Distance' + unit_name)}")
+            if cfg.get("cardinal"):
+                cols.append(f"ayx_st_cardinal({q(src)}, {q(dst)}) AS \"Direction\"")
+            if cfg.get("degrees"):
+                cols.append(f"ayx_st_degrees({q(src)}, {q(dst)}) AS \"DirectionDegrees\"")
+            if not cols:
+                raise CompileError("Tool configured to do no calculations and have no output.")
+            return f"SELECT *, {', '.join(cols)} FROM ({inp}) _s"
+
+        if tool == "velocity.spatialinfo":
+            out = []
+            for item in cfg.get("items") or ["AreaMi"]:
+                num = {"AreaMi": ["AreaSqMi"], "AreaKm": ["AreaSqKm"], "LengthMi": ["LengthMi"],
+                       "LengthKm": ["LengthKm"], "NumParts": ["NumParts"], "NumPoints": ["NumPoints"],
+                       "CentroidXY": ["CentroidX", "CentroidY"], "RectXY": ["BR_Left", "BR_Top", "BR_Right", "BR_Bottom"],
+                       "EndPointsXY": ["Start_X", "Start_Y", "End_X", "End_Y"]}.get(item)
+                obj = {"CentroidObj": ["Centroid"], "RectPolygon": ["BR_Polygon"], "RectObj": ["BR_TopLeft", "BR_BottomRight"],
+                       "EndPointsObj": ["Start", "End"]}.get(item)
+                if num:
+                    cast = "INTEGER" if item in ("NumParts", "NumPoints") else "DOUBLE"
+                    out += [f"CAST(ayx_st_info({g}, '{n}') AS {cast}) AS {q(n)}" for n in num]
+                elif obj:
+                    out += [f"ayx_st_info_obj({g}, '{n}') AS {q(n)}" for n in obj]
+                elif item == "ObjType":
+                    out.append(f"ayx_st_type({g}) AS \"SpatialObjType\"")
+                else:
+                    raise CompileError(f'Unknown SpatialInfo Item: "{item}"')
+            return f"SELECT *, {', '.join(out)} FROM ({inp}) _s"
+
+        if tool in ("velocity.buffer", "velocity.generalize", "velocity.smooth"):
+            if tool == "velocity.buffer":
+                size = (f"TRY_CAST({q(cfg.get('sizeField'))} AS DOUBLE)" if cfg.get("sizeFromField")
+                        else str(float(cfg.get("size") or 1)))
+                expr, suffix = f"ayx_st_buffer({g}, {size}, {ul})", "_Buffer"
+            elif tool == "velocity.generalize":
+                expr, suffix = f"ayx_st_generalize({g}, {float(cfg.get('threshold') or 1)}, {ul})", "_Generalize"
+            else:
+                expr = f"ayx_st_smooth({g}, {int(cfg.get('passes') or 2)}, {float(cfg.get('maxRadius') or 1)}, {ul})"
+                suffix = "_Smooth"
+            return keep_source(fld, fld + suffix, expr, inp)
+
+        if tool == "velocity.tradearea":
+            if cfg.get("radiusFromField"):
+                radii = [f"TRY_CAST({q(cfg.get('radiusField'))} AS DOUBLE)"]
+            else:
+                try:
+                    radii = [str(float(r)) for r in str(cfg.get("radii") or "").replace(";", ",").split(",") if r.strip()]
+                except ValueError as e:
+                    raise CompileError(f"There is a syntax error in the Radii: {cfg.get('radii')}.") from e
+            if not radii:
+                raise CompileError("A radius is required for this tool.")
+            parts = [f"SELECT *, ayx_st_buffer({g}, {r}, {ul}) AS \"SpatialObject_TradeArea\", {r} AS \"RadiusSize\" "
+                     f"FROM ({inp}) _s" for r in radii]
+            body = " UNION ALL ".join(f"({p})" for p in parts)
+            return body if cfg.get("includeSource", True) else f"SELECT * EXCLUDE ({g}) FROM ({body}) _k"
+
+        if tool == "velocity.polybuild":
+            grp, seq = cfg.get("groupField"), cfg.get("sequenceField")
+            order = f" ORDER BY {q(seq)}" if seq else " ORDER BY _rn"
+            built = f"ayx_st_build(list({g}{order}), {_str_lit(cfg.get('buildType') or 'SequencePolygon')}) AS \"SpatialObj_Built\""
+            numbered = f"(SELECT *, row_number() OVER () AS _rn FROM ({inp}) _r) _s"
+            if not grp:
+                return f"SELECT {built} FROM {numbered}"
+            return f"SELECT {q(grp)}, {built} FROM {numbered} GROUP BY {q(grp)} ORDER BY min(_rn)"
+
+        if tool == "velocity.polysplit":
+            how = str(cfg.get("splitTo") or "Point")
+            hole = ', p.h AS "Split_IsHole"' if how.lower() != "point" else ""
+            return (f"SELECT s.* EXCLUDE (_parts, _rn), p.g AS \"Split_SpatialObj\", p.n AS \"Split_SequenceNum\"{hole} "
+                    f"FROM (SELECT *, ayx_st_split({g}, {_str_lit(how)}) AS _parts, row_number() OVER () AS _rn "
+                    f"FROM ({inp}) _a) s, UNNEST(s._parts) AS u(p) ORDER BY s._rn, p.n")
+
+        if tool == "velocity.makegrid":
+            size = float(cfg.get("size") or 1)
+            clip = "TRUE" if cfg.get("clip") else "FALSE"
+            if cfg.get("perObject"):
+                return (f"SELECT s.* EXCLUDE (_cells, _rn), c.name AS \"GridName\", c.g AS \"Grid\" FROM "
+                        f"(SELECT *, ayx_st_grid({g}, {size}, {ul}, {clip}) AS _cells, row_number() OVER () AS _rn "
+                        f"FROM ({inp}) _a) s, UNNEST(s._cells) AS u(c) ORDER BY s._rn, c.k")
+            return (f"SELECT c.name AS \"GridName\", c.g AS \"Grid\" FROM (SELECT ayx_st_grid(ayx_st_union(list({g})), "
+                    f"{size}, {ul}, {clip}) AS _cells FROM ({inp}) _a) s, UNNEST(s._cells) AS u(c)")
+
+        raise CompileError(f"{tool} is not available")
+
     def dynreplace_rules(self, node_id: str):
         """Dynamic Replace's R rows -> (D sql, [(field, [(condition, value, label)])], {field: sql type}).
         Rules apply in R order and the first true condition wins."""
@@ -619,7 +793,16 @@ class Compiler:
             lim = int(cfg.get("limit", 0) or 0)
             return f"SELECT * FROM ({sql}) LIMIT {lim}" if lim > 0 else sql
 
-        if tool == "velocity.textinput":
+        if tool == "velocity.bloboutput":
+            # Records pass through; the run writes each Blob to a file bundle (main._blob_output).
+            return f"SELECT * FROM ({self.one_input(node_id)})"
+
+        if tool == "velocity.macrooutput":
+            return f"SELECT * FROM ({self.one_input(node_id)})"
+
+        if tool in ("velocity.textinput", "velocity.macroinput"):
+            if tool == "velocity.macroinput" and not str(cfg.get("csv") or "").strip():
+                raise CompileError("Macro Input has no template data. Add template rows, or use the macro inside a workflow.")
             sql = text_input_sql(str(cfg.get("csv") or ""))
             lim = int(cfg.get("limit", 0) or 0)
             return f"SELECT * FROM ({sql}) LIMIT {lim}" if lim > 0 else sql
@@ -1021,6 +1204,47 @@ class Compiler:
             if not fld:
                 raise CompileError("Base64 Encoder: choose the text field")
             return f'SELECT *, ayx_base64_macro(CAST({q(fld)} AS VARCHAR)) AS "Base64_encoded" FROM ({self.one_input(node_id)})'
+
+        if tool in SPATIAL_TOOLS:
+            return self._spatial(node_id, anchor, tool, cfg)
+
+        if tool == "velocity.blobinput":
+            files = BLOB_FILES(str(cfg.get("source") or ""))
+            if not files:
+                orig = cfg.get("sourcePath")
+                raise CompileError("Blob Input has no files. Upload the files (as a file bundle) and pick it"
+                                   + (f" — the workflow read {orig}" if orig else "") + ".")
+            by_name = {n.lower(): p for n, p in files}
+
+            def pick(v):
+                v = str(v or "")
+                return by_name.get(v.lower()) or by_name.get(re.split(r"[\\/]", v)[-1].lower())
+            if cfg.get("fromField") or self.inputs(node_id, "input"):
+                # ponytail: the field holds the whole file name (Designer's "Path" mode); Prefix/Suffix not yet
+                inp = self.one_input(node_id)
+                fld = q(cfg.get("field") or "FileName")
+                vals = (self.probe.fetchrow(f"SELECT list(DISTINCT CAST({fld} AS VARCHAR)) FROM ({inp}) _v")[0]
+                        if self.probe else []) or []
+                pairs = [(v, pick(v)) for v in vals if pick(v)]
+                if not pairs:
+                    return f'SELECT *, NULL::BLOB AS "Blob" FROM ({inp}) _i'
+                lut = ", ".join(f"({_str_lit(v)}, {_str_lit(p)})" for v, p in pairs)
+                blobs = f"SELECT m._v, b.content FROM (VALUES {lut}) m(_v, _p) JOIN read_blob([{', '.join(_str_lit(p) for _, p in pairs)}]) b ON b.filename = m._p"
+                return (f"SELECT i.* EXCLUDE (_rn), x.content AS \"Blob\" FROM "
+                        f"(SELECT *, row_number() OVER () AS _rn FROM ({inp}) _a) i "
+                        f"LEFT JOIN ({blobs}) x ON x._v = CAST(i.{fld} AS VARCHAR) ORDER BY i._rn")
+            want = str(cfg.get("file") or "").strip()
+            chosen = [(n, p) for n, p in files if not want or pick(want) == p]
+            if not chosen:
+                raise CompileError(f"Cannot access file: {want}")
+            lut = ", ".join(f"({k}, {_str_lit(n)}, {_str_lit(p)})" for k, (n, p) in enumerate(chosen))
+            return (f"SELECT m.\"FileName\", b.content AS \"Blob\" FROM (VALUES {lut}) m(_k, \"FileName\", _p) "
+                    f"JOIN read_blob([{', '.join(_str_lit(p) for _, p in chosen)}]) b ON b.filename = m._p ORDER BY m._k")
+
+        if tool == "velocity.datetimenow":
+            # The stock Date Time Now macro: DateTimeNow() through the DateTime tool -> text.
+            fmt = _rx_lit(alteryx_fmt(cfg.get("format") or "yyyy-MM-dd"))
+            return f"SELECT strftime(CAST(now() AS TIMESTAMP), '{fmt}') AS \"DateTimeNow\""
 
         if tool == "velocity.appendfields":
             t = self.sql_for(*self.inputs(node_id, "target")[0])

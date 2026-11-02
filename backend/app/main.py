@@ -229,6 +229,20 @@ def _dataset_name(source: str) -> str:
 engine_mod.DATASET_NAME = _dataset_name
 
 
+def _blob_files(source: str) -> "list[tuple[str, str]]":
+    """Blob Input reads an uploaded file bundle; its id is checked like any dataset id."""
+    bid = str(source).replace("upload:", "")
+    try:
+        files = bundles.files(DATA_DIR, bid)
+    except KeyError:
+        return []
+    root = bundles.bundle_root(DATA_DIR) / bid / "files"
+    return [(n, (root / n).as_posix()) for n in files if (root / n).is_file()]
+
+
+engine_mod.BLOB_FILES = _blob_files
+
+
 def register_views(c: duckdb.DuckDBPyConnection, ids: "set[str] | None" = None) -> None:
     """Register dataset views. Pass a set of ids to register ONLY those (fast) —
     registering the whole catalog (hundreds of datasets) on every request was the
@@ -481,6 +495,25 @@ def _indb_compose(nid: str, nodes: dict, edges: list, ctx: "dict | None" = None)
         if lk == rk:
             return f"SELECT * FROM ({lsql}) _l JOIN ({rsql}) _r USING ({iq(lk)})", lcid
         return f"SELECT _l.*, _r.* FROM ({lsql}) _l JOIN ({rsql}) _r ON _l.{iq(lk)} = _r.{iq(rk)}", lcid
+
+    if tool == "velocity.indb.browse":
+        # Browse In-DB shows the first N records (Designer's default 100); 0 = all.
+        up, cid = upstream()
+        n = int(cfg.get("n", 100) or 0)
+        return (f"SELECT * FROM ({up}) _b LIMIT {n}" if n > 0 else up), cid
+
+    if tool == "velocity.indb.transpose":
+        # Key fields stay; every data field becomes a Name / Value row, all on the database.
+        up, cid = upstream()
+        iq, _ = _conn_iq(cid)
+        keys = [str(k) for k in cfg.get("keys") or []]
+        data = [str(d) for d in cfg.get("data") or []]
+        if not data:
+            raise CompileError("Transpose In-DB: choose the data fields to transpose.")
+        kcols = "".join(f"{iq(k)}, " for k in keys)
+        parts = [f"SELECT {kcols}'{d.replace(chr(39), chr(39) * 2)}' AS {iq('Name')}, "
+                 f"CAST({iq(d)} AS VARCHAR(4000)) AS {iq('Value')} FROM ({up}) _t{i}" for i, d in enumerate(data)]
+        return " UNION ALL ".join(parts), cid
 
     if tool in ("velocity.indb.stream", "velocity.indb.write"):
         return upstream()
@@ -2249,9 +2282,10 @@ def run_graph(req: RunGraphRequest, request: Request):
                     total_rows += rows_out
                     nodes_run += 1
                     msgs = []
-                    if tool in DEV_MSG:
+                    if tool in DEV_MSG or tool == "velocity.bloboutput":
                         try:
-                            msgs = _dev_messages(c, wf2, nid, overrides, _nerr[0])
+                            msgs = (_blob_output(c, wf2, nid, overrides, user) if tool == "velocity.bloboutput"
+                                    else _dev_messages(c, wf2, nid, overrides, _nerr[0]))
                         except Exception as e:  # noqa: BLE001
                             msgs = [{"level": "error", "text": str(e)[:500]}]
                         _nerr[0] += sum(m["level"] == "error" for m in msgs)
@@ -2285,6 +2319,43 @@ def _dev_messages(c, wf: dict, nid: str, overrides: dict, prior_errors: int) -> 
         return devtools.messages(c, comp, nid, prior_errors)
     finally:
         engine_mod.CONSTANTS.reset(token)
+
+
+def _blob_name(cfg: dict, value, k: int) -> str:
+    """Blob Output's file name for one record (Designer's Modify File Name options)."""
+    base = re.split(r"[\\/]", str(cfg.get("fileName") or ""))[-1] or f"Blob_{k}"
+    v = re.split(r"[\\/]", str(value or ""))[-1]
+    mode = str(cfg.get("modify") or "FileName").lower()
+    stem, ext = os.path.splitext(base)
+    if not v:
+        return base if k == 1 else f"{stem}_{k}{ext}"
+    if mode == "prefix":
+        return v + base
+    if mode == "suffix":
+        return f"{stem}{v}{ext}"
+    return v  # FileName / Path: the field names the file
+
+
+def _blob_output(c, wf: dict, nid: str, overrides: dict, user: dict) -> list:
+    """Blob Output: write each record's Blob into a new file bundle owned by the runner."""
+    cfg = next(n for n in wf["nodes"] if n["id"] == nid).get("config") or {}
+    sql = overrides.get((nid, "output")) or compile_workflow(
+        wf, nid, "output", lambda s: view_name(s.replace("upload:", "")), probe=_make_probe(c), overrides=overrides)
+    blob, name = cfg.get("blobField") or "Blob", cfg.get("nameField") or ""
+    pick = f'"{name}"' if name else "NULL"
+    rows = c.execute(f'SELECT "{blob}", {pick} FROM ({sql}) _b').fetchall()
+    items = [(_blob_name(cfg, nm, k), bytes(data)) for k, (data, nm) in enumerate(rows, 1) if data is not None]
+    if not items:
+        return [{"level": "warn", "text": "No Blob values to write."}]
+    bid = bundles.new_id()
+    info = bundles.add_files(DATA_DIR, bid, f"Blob Output {nid}", items)
+    security.record_dataset(bid, user, info["name"])
+    out = [{"level": "info", "text": f'{info["files"]} files written to the file bundle "{info["name"]}" '
+                                     f"(id {bid}; download at /api/bundles/{bid}/download)"}]
+    if info["files"] < len(items):
+        out.append({"level": "warn", "text": f"{len(items) - info['files']} files were skipped: only "
+                                             f"{', '.join(sorted(bundles.ALLOWED_EXT))} files are stored."})
+    return out
 
 
 def _descendants(edges: list, nid: str) -> "set[str]":
@@ -2956,6 +3027,27 @@ def get_bundle(bid: str, request: Request) -> dict:
         return bundles.summary(DATA_DIR, bid)
     except KeyError:
         raise HTTPException(404, "Unknown bundle") from None
+
+
+@app.get("/api/bundles/{bid}/download")
+def download_bundle(bid: str, request: Request):
+    """Every file of a bundle as one .zip (Blob Output's files, attachments)."""
+    import io as _io
+    import zipfile as _zip
+    from fastapi.responses import Response
+    security.assert_dataset_access(bid, _user(request))
+    try:
+        names = bundles.files(DATA_DIR, bid)
+    except KeyError:
+        raise HTTPException(404, "Unknown bundle") from None
+    root = bundles.bundle_root(DATA_DIR) / bid / "files"
+    buf = _io.BytesIO()
+    with _zip.ZipFile(buf, "w", _zip.ZIP_DEFLATED) as z:
+        for n in names:
+            if (root / n).is_file():
+                z.write(root / n, n)
+    return Response(buf.getvalue(), media_type="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="{bid}.zip"'})
 
 
 @app.delete("/api/bundles/{bid}")

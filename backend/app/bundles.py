@@ -138,6 +138,14 @@ def add_files(data_dir: Path, bid: str, name: str, items: list[tuple[str, Any]])
     return summary(data_dir, bid)
 
 
+def files(data_dir: Path, bid: str) -> list[str]:
+    """Every stored file name of a bundle (KeyError when it does not exist)."""
+    meta_p = bundle_root(data_dir) / bid / "index.json"
+    if not meta_p.exists():
+        raise KeyError(bid)
+    return list(json.loads(meta_p.read_text(encoding="utf-8"))["files"])
+
+
 def summary(data_dir: Path, bid: str) -> dict[str, Any]:
     _load(data_dir, bid)
     return {"id": bid, **_META[bid]}

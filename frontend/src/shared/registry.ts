@@ -491,6 +491,9 @@ export const TOOLS: ToolMeta[] = [
   }),
   t({ toolId: 'velocity.expectequal', name: 'Expect Equal', category: 'developer', icon: 'GitCompare', blurb: 'Error when the Actual stream differs from Expected: fields, order, types, values or row count.', inputs: [IN('expected', 'E'), IN('actual', 'A')], outputs: [], capabilities: [], runnable: true, config: [] }),
   t({ toolId: 'velocity.throttle', name: 'Throttle', category: 'developer', icon: 'Gauge', blurb: 'Records per minute (AMP passes records straight through, as Velocity does).', inputs: [IN()], outputs: [OUT()], capabilities: [], config: [f('perMinute', 'Records per minute', 'number', { default: 60 })] }),
+  t({ toolId: 'velocity.datetimenow', name: 'Date Time Now', category: 'inout', icon: 'CalendarClock', blurb: 'One record: the run date and time as text (DateTimeNow), in the chosen format.', inputs: [], outputs: [OUT()], capabilities: [], config: [f('format', 'Output format', 'select', { default: 'yyyy-MM-dd', options: ['HH:mm:ss', 'day, dd Month, yyyy', 'dd-MM-yy', 'dd-MM-yyyy', 'dd-Mon.-yy', 'dd Month, yyyy', 'dd/MM/yy', 'dd/MM/yyyy', 'dy., Month dd, yyyy', 'MM-dd-yy', 'MM-dd-yyyy', 'MM/dd/yy', 'MM/dd/yyyy', 'Mon dd', 'Month dd, yyyy', 'Month, yyyy', 'yyyy-MM-dd', 'yyyyMMdd', 'yyyy-MM-dd hh:mm:ss', 'MM/dd/yyyy hh:mm:ss', 'MM/dd/yy hh:mm:ss', 'dd/MM/yyyy hh:mm:ss', 'dd/MM/yy hh:mm:ss'].map((v) => ({ value: v, label: v })) })] }),
+  t({ toolId: 'velocity.blobinput', name: 'Blob Input', category: 'developer', icon: 'FileInput', blurb: 'Read uploaded files into a Blob field — every file of a bundle, one file, or the file named in each record.', inputs: [IN('input', 'In', 'optional')], outputs: [OUT()], capabilities: [], config: [f('source', 'Uploaded file bundle', 'text', { help: 'Upload the files as a bundle (Email → attachments), then paste its id.' }), f('file', 'File name (blank = all files)', 'text'), f('field', 'File name field (when an input is connected)', 'column')] }),
+  t({ toolId: 'velocity.bloboutput', name: 'Blob Output', category: 'developer', icon: 'FileOutput', blurb: "Write each record's Blob to a file — collected in a downloadable file bundle; records pass through.", inputs: [IN()], outputs: [OUT()], capabilities: [], runnable: true, config: [f('blobField', 'Blob field', 'column'), f('fileName', 'File name', 'text', { default: 'Blob.bin' }), f('nameField', 'Name from field', 'column'), f('modify', 'Use the field to', 'select', { default: 'FileName', options: [{ value: 'FileName', label: 'Replace the file name' }, { value: 'Prefix', label: 'Prefix the file name' }, { value: 'Suffix', label: 'Suffix the file name' }] })] }),
   t({
     toolId: 'velocity.blobconvert',
     name: 'Blob Convert',
@@ -835,6 +838,8 @@ export const TOOLS: ToolMeta[] = [
   t({ toolId: 'velocity.indb.write', name: 'In-DB Write', category: 'indb', icon: 'HardDriveUpload', blurb: 'CREATE TABLE AS on the database — zero data movement.', inputs: [IN()], outputs: [], capabilities: ['SQL_PUSHDOWN'], config: [f('table', 'Target table (schema.table)', 'text'), f('mode', 'Write mode', 'select', { default: 'create', options: [{ value: 'create', label: 'Create new (fail if exists)' }, { value: 'replace', label: 'Overwrite (drop + create)' }, { value: 'append', label: 'Append to existing' }] })] }),
   t({ toolId: 'velocity.indb.stream', name: 'Data Stream Out', category: 'indb', icon: 'ArrowDownToLine', blurb: 'Pull the in-DB result into the engine (Arrow) for in-memory tools.', inputs: [IN()], outputs: [OUT()], capabilities: ['SQL_PUSHDOWN'], runnable: true, config: [] }),
   t({ toolId: 'velocity.indb.streamin', name: 'Data Stream In', category: 'indb', icon: 'ArrowUpFromLine', blurb: 'Stage in-memory data into the database and continue in-DB.', inputs: [IN()], outputs: [OUT()], capabilities: ['SQL_PUSHDOWN'], runnable: true, config: [] }),
+  t({ toolId: 'velocity.indb.browse', name: 'Browse In-DB', category: 'indb', icon: 'Eye', blurb: 'Look at the first N records of an in-database stream (0 = all).', inputs: [IN()], outputs: [], capabilities: ['SQL_PUSHDOWN'], runnable: true, config: [f('n', 'Records to show', 'number', { default: 100, min: 0 })] }),
+  t({ toolId: 'velocity.indb.transpose', name: 'Transpose In-DB', category: 'indb', icon: 'Rotate3d', blurb: 'Pushdown transpose: key fields stay, each data field becomes a Name / Value row.', inputs: [IN()], outputs: [OUT()], capabilities: ['SQL_PUSHDOWN'], runnable: true, config: [f('keys', 'Key fields', 'columns'), f('data', 'Data fields', 'columns')] }),
   t({ toolId: 'velocity.indb.sample', name: 'Sample In-DB', category: 'indb', icon: 'FlaskConical', blurb: 'Pushdown LIMIT — first N rows, cheap on huge tables.', inputs: [IN()], outputs: [OUT()], capabilities: ['SQL_PUSHDOWN'], runnable: true, config: [f('n', 'Records', 'number', { default: 100, min: 1 })] }),
   t({ toolId: 'velocity.indb.union', name: 'Union In-DB', category: 'indb', icon: 'Combine', blurb: 'Pushdown UNION ALL of in-DB streams (positional).', inputs: [IN('input', 'In', 'multiple')], outputs: [OUT()], capabilities: ['SQL_PUSHDOWN'], runnable: true, config: [] }),
 
@@ -938,14 +943,99 @@ export const TOOLS: ToolMeta[] = [
   t({ toolId: 'velocity.notes', name: 'Workflow Notes', category: 'documentation', icon: 'NotebookPen', blurb: 'Markdown notes for the workflow.', inputs: [], outputs: [], capabilities: [], config: [f('md', 'Markdown', 'textarea')] }),
 
   /* ------------------------------ Spatial ---------------------------- */
-  t({ toolId: 'velocity.createpoints', name: 'Create Points', category: 'spatial', icon: 'MapPin', blurb: 'Build point geometry from lat/lng.', inputs: [IN()], outputs: [OUT()], capabilities: [], config: [f('lat', 'Latitude', 'column'), f('lng', 'Longitude', 'column')] }),
-  t({ toolId: 'velocity.distance', name: 'Distance', category: 'spatial', icon: 'Ruler', blurb: 'Haversine + geodesic distance.', inputs: [IN()], outputs: [OUT()], capabilities: [], config: [] }),
-  t({ toolId: 'velocity.spatialmatch', name: 'Spatial Match', category: 'spatial', icon: 'MapPinned', blurb: 'STRtree point-in-polygon.', inputs: [IN('target', 'T'), IN('universe', 'U')], outputs: [OUT()], capabilities: [], config: [] }),
-  t({ toolId: 'velocity.buffer', name: 'Buffer', category: 'spatial', icon: 'Circle', blurb: 'Expand geometry by a radius.', inputs: [IN()], outputs: [OUT()], capabilities: [], config: [f('radius', 'Radius (km)', 'number', { default: 5 })] }),
-  t({ toolId: 'velocity.spatialinfo', name: 'Spatial Info', category: 'spatial', icon: 'Info', blurb: 'Area, centroid, bounds.', inputs: [IN()], outputs: [OUT()], capabilities: [], config: [] }),
-  t({ toolId: 'velocity.tradearea', name: 'Trade Area', category: 'spatial', icon: 'Target', blurb: 'Drive-time / radius trade areas.', inputs: [IN()], outputs: [OUT()], capabilities: [], config: [] }),
-  t({ toolId: 'velocity.polybuild', name: 'Poly-Build', category: 'spatial', icon: 'Pentagon', blurb: 'Build polygons from points.', inputs: [IN()], outputs: [OUT()], capabilities: [], config: [] }),
-  t({ toolId: 'velocity.polysplit', name: 'Poly-Split', category: 'spatial', icon: 'Split', blurb: 'Split polygons into parts.', inputs: [IN()], outputs: [OUT()], capabilities: [], config: [] }),
+  t({ toolId: 'velocity.createpoints', name: 'Create Points', category: 'spatial', icon: 'MapPin', blurb: 'Point spatial object (Centroid) from longitude / latitude fields.', inputs: [IN()], outputs: [OUT()], capabilities: [], config: [f('x', 'X field (longitude)', 'column'), f('y', 'Y field (latitude)', 'column'), f('mode', 'Values are', 'select', { default: 'Double', options: [{ value: 'Double', label: 'Lat/Long floating point' }, { value: 'Int', label: 'Lat/Long integers (x 1,000,000)' }] })] }),
+  t({
+    toolId: 'velocity.distance', name: 'Distance', category: 'spatial', icon: 'Ruler',
+    blurb: 'Ellipsoidal distance from a point to the nearest part of another object, with direction.',
+    inputs: [IN()], outputs: [OUT()], capabilities: [],
+    config: [
+      f('source', 'Point (or centroid) source field', 'column'), f('dest', 'Destination field', 'column'),
+      f('outputDistance', 'Output distance', 'bool', { default: true }),
+      f('insideEdge', 'Inside a polygon: distance to the edge (negative)', 'bool', { default: false }),
+      f('cardinal', 'Output cardinal direction', 'bool', { default: false }),
+      f('degrees', 'Output direction in degrees', 'bool', { default: false }),
+      f('units', 'Units', 'select', { default: 'Miles', options: ['Miles', 'Kilometers', 'Meters', 'Feet'].map((v) => ({ value: v, label: v })) }),
+    ],
+  }),
+  t({
+    toolId: 'velocity.spatialmatch', name: 'Spatial Match', category: 'spatial', icon: 'MapPinned',
+    blurb: 'Pair Target records with the Universe objects they intersect, contain, sit within or touch.',
+    inputs: [IN('target', 'T'), IN('universe', 'U')], outputs: [OUT('matched', 'M'), OUT('unmatched', 'U')], capabilities: [],
+    config: [
+      f('targetField', 'Target spatial field', 'column'), f('universeField', 'Universe spatial field', 'text', { default: 'SpatialObj' }),
+      f('method', 'Match when Target', 'select', { default: 'Intersects', options: [{ value: 'Intersects', label: 'Intersects' }, { value: 'Contains', label: 'Contains' }, { value: 'Within', label: 'Within' }, { value: 'Touches', label: 'Touches' }, { value: 'TouchesOrIntersects', label: 'Touches or intersects' }, { value: 'BoundingRectangleOnly', label: 'Bounding rectangles overlap' }] }),
+    ],
+  }),
+  t({
+    toolId: 'velocity.findnearest', name: 'Find Nearest', category: 'spatial', icon: 'LocateFixed',
+    blurb: 'For each Target, the N nearest Universe objects within a distance (DistanceMiles, FindNearestRank).',
+    inputs: [IN('target', 'T'), IN('universe', 'U')], outputs: [OUT('matched', 'M'), OUT('unmatched', 'U')], capabilities: [],
+    config: [
+      f('targetField', 'Target spatial field', 'column'), f('universeField', 'Universe spatial field', 'text', { default: 'SpatialObj' }),
+      f('howMany', 'How many', 'number', { default: 1 }), f('maxDistance', 'Maximum distance (0 = none)', 'number', { default: 0 }),
+      f('units', 'Units', 'select', { default: 'Miles', options: [{ value: 'Miles', label: 'Miles' }, { value: 'Kilometers', label: 'Kilometers' }] }),
+      f('ignore0', 'Ignore zero-distance matches', 'bool', { default: false }),
+    ],
+  }),
+  t({
+    toolId: 'velocity.buffer', name: 'Buffer', category: 'spatial', icon: 'Circle',
+    blurb: 'Expand (or shrink) each object by a distance: <field>_Buffer.',
+    inputs: [IN()], outputs: [OUT()], capabilities: [],
+    config: [
+      f('field', 'Spatial field', 'column'), f('size', 'Buffer size', 'number', { default: 1 }),
+      f('sizeFromField', 'Size from a field', 'bool', { default: false }), f('sizeField', 'Size field', 'column', { visibleWhen: (c) => !!c.sizeFromField }),
+      f('units', 'Units', 'select', { default: 'Miles', options: [{ value: 'Miles', label: 'Miles' }, { value: 'Kilometers', label: 'Kilometers' }] }),
+      f('includeSource', 'Keep the source object', 'bool', { default: true }),
+    ],
+  }),
+  t({
+    toolId: 'velocity.spatialinfo', name: 'Spatial Info', category: 'spatial', icon: 'Info',
+    blurb: 'Area, length, parts, points, type, centroid, bounding rectangle and end points of an object.',
+    inputs: [IN()], outputs: [OUT()], capabilities: [],
+    config: [
+      f('field', 'Spatial field', 'column'),
+      f('items', 'Items to output', 'multiselect', { options: ([['AreaMi', 'Area (sq miles)'], ['AreaKm', 'Area (sq km)'], ['LengthMi', 'Length (miles)'], ['LengthKm', 'Length (km)'], ['NumParts', 'Number of parts'], ['NumPoints', 'Number of points'], ['ObjType', 'Object type'], ['CentroidXY', 'Centroid as X, Y'], ['CentroidObj', 'Centroid as object'], ['RectXY', 'Bounding rectangle as X, Y'], ['RectPolygon', 'Bounding rectangle as polygon'], ['RectObj', 'Bounding rectangle as points'], ['EndPointsXY', 'End points as X, Y'], ['EndPointsObj', 'End points as objects']] as [string, string][]).map(([value, label]) => ({ value, label })) }),
+    ],
+  }),
+  t({
+    toolId: 'velocity.tradearea', name: 'Trade Area', category: 'spatial', icon: 'Target',
+    blurb: 'Radius trade areas around points: one record per radius (SpatialObject_TradeArea, RadiusSize).',
+    inputs: [IN()], outputs: [OUT()], capabilities: [],
+    config: [
+      f('field', 'Point field', 'column'), f('radii', 'Radii (comma separated)', 'text', { default: '5' }),
+      f('radiusFromField', 'Radius from a field', 'bool', { default: false }), f('radiusField', 'Radius field', 'column', { visibleWhen: (c) => !!c.radiusFromField }),
+      f('units', 'Units', 'select', { default: 'Miles', options: [{ value: 'Miles', label: 'Miles' }, { value: 'Kilometers', label: 'Kilometers' }] }),
+      f('includeSource', 'Keep the source point', 'bool', { default: true }),
+    ],
+  }),
+  t({
+    toolId: 'velocity.polybuild', name: 'Poly-Build', category: 'spatial', icon: 'Pentagon',
+    blurb: 'Build a polygon, polyline or convex hull from points, per group, in sequence order.',
+    inputs: [IN()], outputs: [OUT()], capabilities: [],
+    config: [
+      f('field', 'Point field', 'column'), f('groupField', 'Group by', 'column'), f('sequenceField', 'Sequence field', 'column'),
+      f('buildType', 'Build', 'select', { default: 'SequencePolygon', options: [{ value: 'SequencePolygon', label: 'Sequence polygon' }, { value: 'SequencePolyline', label: 'Sequence polyline' }, { value: 'ConvexHull', label: 'Convex hull' }] }),
+    ],
+  }),
+  t({
+    toolId: 'velocity.polysplit', name: 'Poly-Split', category: 'spatial', icon: 'Split',
+    blurb: 'Split each object into its points or regions (Split_SpatialObj, Split_SequenceNum).',
+    inputs: [IN()], outputs: [OUT()], capabilities: [],
+    config: [f('field', 'Spatial field', 'column'), f('splitTo', 'Split to', 'select', { default: 'Point', options: [{ value: 'Point', label: 'Points' }, { value: 'RegionsWithHoles', label: 'Regions (keep holes)' }, { value: 'Regions', label: 'Regions and holes' }] })],
+  }),
+  t({
+    toolId: 'velocity.spatialprocess', name: 'Spatial Process', category: 'spatial', icon: 'Combine',
+    blurb: "Combine, intersect, or cut a record's two spatial objects (SpatialObj_Process).",
+    inputs: [IN()], outputs: [OUT()], capabilities: [],
+    config: [
+      f('field1', '1st spatial field', 'column'), f('field2', '2nd spatial field', 'column'),
+      f('action', 'Action', 'select', { default: 'Combine', options: [{ value: 'Combine', label: 'Combine' }, { value: 'Cut1_From2', label: 'Cut 1st from 2nd' }, { value: 'Cut2_From1', label: 'Cut 2nd from 1st' }, { value: 'Intersection', label: 'Intersection' }, { value: 'InverseIntersection', label: 'Inverse intersection' }] }),
+      f('noEmpty', "Don't output empty objects", 'bool', { default: false }),
+    ],
+  }),
+  t({ toolId: 'velocity.generalize', name: 'Generalize', category: 'spatial', icon: 'Spline', blurb: 'Drop vertices closer than a threshold to the simplified line (<field>_Generalize).', inputs: [IN()], outputs: [OUT()], capabilities: [], config: [f('field', 'Spatial field', 'column'), f('threshold', 'Threshold', 'number', { default: 1 }), f('units', 'Units', 'select', { default: 'Miles', options: [{ value: 'Miles', label: 'Miles' }, { value: 'Kilometers', label: 'Kilometers' }] }), f('includeSource', 'Keep the source object', 'bool', { default: true })] }),
+  t({ toolId: 'velocity.smooth', name: 'Smooth', category: 'spatial', icon: 'Waves', blurb: 'Round the corners of polygons and lines (<field>_Smooth).', inputs: [IN()], outputs: [OUT()], capabilities: [], config: [f('field', 'Spatial field', 'column'), f('passes', 'Passes', 'number', { default: 2 }), f('maxRadius', 'Maximum radius', 'number', { default: 1 }), f('units', 'Units', 'select', { default: 'Miles', options: [{ value: 'Miles', label: 'Miles' }, { value: 'Kilometers', label: 'Kilometers' }] }), f('includeSource', 'Keep the source object', 'bool', { default: true })] }),
+  t({ toolId: 'velocity.makegrid', name: 'Make Grid', category: 'spatial', icon: 'Grid3x3', blurb: 'Square grid cells over the layer, or over each object (GridName, Grid).', inputs: [IN()], outputs: [OUT()], capabilities: [], config: [f('field', 'Spatial field', 'column'), f('size', 'Grid size', 'number', { default: 1 }), f('units', 'Units', 'select', { default: 'Miles', options: [{ value: 'Miles', label: 'Miles' }, { value: 'Kilometers', label: 'Kilometers' }] }), f('perObject', 'A grid for each object', 'bool', { default: false }), f('clip', 'Clip to polygons', 'bool', { default: false, visibleWhen: (c) => !!c.perObject })] }),
   t({ toolId: 'velocity.heatgrid', name: 'Heat Map Grid', category: 'spatial', icon: 'Grid2x2', blurb: 'Bin points into a heat grid.', inputs: [IN()], outputs: [OUT()], capabilities: [], config: [] }),
   t({ toolId: 'velocity.geocoder', name: 'Geocoder', category: 'spatial', icon: 'Navigation', blurb: 'Address ↔ coordinates (pluggable).', inputs: [IN()], outputs: [OUT()], capabilities: [], config: [f('address', 'Address column', 'column')] }),
 
@@ -953,6 +1043,8 @@ export const TOOLS: ToolMeta[] = [
   t({ toolId: 'velocity.textboxui', name: 'Text Box (UI)', category: 'interface', icon: 'FormInput', blurb: 'App/analytic input control.', inputs: [IN('input', 'In', 'optional')], outputs: [OUT('q', 'Q')], capabilities: [], config: [f('name', 'Name', 'text')] }),
   t({ toolId: 'velocity.dropdown', name: 'Drop Down', category: 'interface', icon: 'ChevronDown', blurb: 'Choice control for analytic apps.', inputs: [IN('input', 'In', 'optional')], outputs: [OUT('q', 'Q')], capabilities: [], config: [f('name', 'Name', 'text'), f('choices', 'Choices', 'textarea')] }),
   t({ toolId: 'velocity.action', name: 'Action', category: 'interface', icon: 'Zap', blurb: 'Update downstream config from a control.', inputs: [IN('q', 'Q')], outputs: [OUT()], capabilities: [], config: [] }),
+  t({ toolId: 'velocity.macroinput', name: 'Macro Input', category: 'interface', icon: 'LogIn', blurb: "A macro's input. Run on its own it plays the template rows; inside a workflow the caller's records arrive here.", inputs: [], outputs: [OUT()], capabilities: [], config: [f('name', 'Input name', 'text', { default: 'Macro Input' }), f('csv', 'Template data (CSV, header first)', 'textarea')] }),
+  t({ toolId: 'velocity.macrooutput', name: 'Macro Output', category: 'interface', icon: 'LogOut', blurb: "A macro's output: records here leave the macro.", inputs: [IN()], outputs: [OUT()], capabilities: [], config: [f('name', 'Output name', 'text', { default: 'Output' })] }),
   t({ toolId: 'velocity.controlparam', name: 'Control Parameter', category: 'interface', icon: 'SlidersHorizontal', blurb: 'Batch macro control input.', inputs: [], outputs: [OUT('q', 'Q')], capabilities: [], config: [f('name', 'Name', 'text')] }),
 
   /* ------------------------ Data Investigation ----------------------- */

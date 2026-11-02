@@ -1274,3 +1274,5 @@ def register(c) -> None:
             c.create_function(name, fn, args, ret, null_handling="special")
         except Exception:  # noqa: BLE001 - already registered on this connection
             pass
+    from . import spatial  # the Spatial tools' ayx_st_* functions
+    spatial.register(c)

@@ -32,6 +32,24 @@ TOOL_MAP: dict[str, str] = {
     "ExpectEqual": "velocity.expectequal",
     "Throttle": "velocity.throttle",
     "BlobConvert": "velocity.blobconvert",
+    "DateTimeNow": "velocity.datetimenow",
+    "CreatePoints": "velocity.createpoints",
+    "Distance": "velocity.distance",
+    "SpatialInfo": "velocity.spatialinfo",
+    "Buffer": "velocity.buffer",
+    "TradeArea": "velocity.tradearea",
+    "PolyBuild": "velocity.polybuild",
+    "PolySplit": "velocity.polysplit",
+    "SpatialMatch": "velocity.spatialmatch",
+    "FindNearest": "velocity.findnearest",
+    "Generalize": "velocity.generalize",
+    "Smooth": "velocity.smooth",
+    "MakeGrid": "velocity.makegrid",
+    "SpatialProcess": "velocity.spatialprocess",
+    "BlobInput": "velocity.blobinput",
+    "MacroInput": "velocity.macroinput",
+    "MacroOutput": "velocity.macrooutput",
+    "BlobOutput": "velocity.bloboutput",
     "AlteryxSelect": "velocity.select",
     "Filter": "velocity.filter",
     "Formula": "velocity.formula",
@@ -81,6 +99,8 @@ OUT_ANCHOR = {
                                 "1": "one", "2": "two", "3": "three"},
     "velocity.dynamicreplace": {"Output": "output", "Counts": "counts"},
     "velocity.detour": {"Left": "left", "Right": "right"},
+    "velocity.spatialmatch": {"Matched": "matched", "Unmatched": "unmatched"},
+    "velocity.findnearest": {"Matched": "matched", "Unmatched": "unmatched"},
 }
 IN_ANCHOR = {
     "velocity.join": {"Left": "left", "Right": "right"},
@@ -92,6 +112,8 @@ IN_ANCHOR = {
     "velocity.dynamicreplace": {"Input": "input", "Expressions": "right"},
     "velocity.detourend": {"Left": "left", "Right": "right"},
     "velocity.expectequal": {"Expected": "expected", "Actual": "actual"},
+    "velocity.spatialmatch": {"Targets": "target", "Universe": "universe"},
+    "velocity.findnearest": {"Targets": "target", "Universe": "universe"},
 }
 
 # Fallback anchor for a tool that has NO plain "output"/"input" port. Alteryx
@@ -104,6 +126,8 @@ OUT_DEFAULT = {
     "velocity.unique": "unique",
     "velocity.blockuntildone": "one",
     "velocity.detour": "left",
+    "velocity.spatialmatch": "matched",
+    "velocity.findnearest": "matched",
 }
 IN_DEFAULT = {
     "velocity.join": "left",
@@ -526,6 +550,78 @@ DEV_CFG = {
     "velocity.test": _cfg_test,
     "velocity.throttle": lambda c: {"perMinute": int(_txt(c.find("RecordsPerMinute")) or 60)},
     "velocity.blobconvert": _cfg_blobconvert,
+    "velocity.datetimenow": lambda c: {
+        "format": _txt(c.find("Value[@name='OutputFormat']")) or "yyyy-MM-dd",
+        "language": _txt(c.find("Value[@name='Language']")) or "English"},
+    "velocity.createpoints": lambda c: {
+        "x": _attr(c.find("Fields"), "fieldX") or "", "y": _attr(c.find("Fields"), "fieldY") or "",
+        "mode": _txt(c.find("Mode")) or "Double"},
+    "velocity.distance": lambda c: {
+        "source": _txt(c.find("SpatialObjSource")), "dest": _txt(c.find("SpatialObjDest")),
+        "outputDistance": _flag(c, "OutputDistance"), "insideEdge": _flag(c, "DistToInsideEdge"),
+        "cardinal": _flag(c, "OutputCardinalDirection"), "degrees": _flag(c, "OutputDirectionDegrees"),
+        "units": _txt(c.find("OutputUnits")) or "Miles"},
+    "velocity.spatialinfo": lambda c: {
+        "field": _attr(c.find("SpatialObj"), "field") or "SpatialObj",
+        "items": [i.get("name") for i in c.findall("SelectedItems/Item") if i.get("name")]},
+    "velocity.buffer": lambda c: {
+        "field": _txt(c.find("SpatialObjectField")), "includeSource": _flag(c, "IncludeSourceInOutput"),
+        "generalize": _flag(c, "GeneralizeToOnePercent"),
+        "sizeFromField": _txt(c.find("BufferSizeSource")).lower() == "fromfield",
+        "size": float(_txt(c.find("BufferSizeSpecificValue")) or 1), "sizeField": _txt(c.find("BufferSizeField")),
+        "units": _txt(c.find("Units")) or "Miles"},
+    "velocity.tradearea": lambda c: {
+        "field": _attr(c.find("SpatialObj"), "field") or "SpatialObj",
+        "includeSource": (_attr(c.find("SpatialObj"), "includeOut") or "True").lower() == "true",
+        "units": _attr(c.find("Units"), "units") or "Miles",
+        "noOverlap": (_attr(c.find("Units"), "noOverlap") or "").lower() == "true",
+        "radiusFromField": _flag(c, "Radius_FromField"), "radiusField": _txt(c.find("Radius_Field")),
+        "radii": _txt(c.find("Radii"))},
+    "velocity.polybuild": lambda c: {
+        "field": _attr(c.find("SpatialObj"), "field") or "SpatialObj",
+        "groupField": _attr(c.find("GroupField"), "field") or "",
+        "sequenceField": _attr(c.find("SequenceField"), "field") or "",
+        "buildType": _txt(c.find("BuildType")) or "SequencePolygon"},
+    "velocity.polysplit": lambda c: {
+        "field": _attr(c.find("SpatialObj"), "field") or "SpatialObj",
+        "splitTo": _attr(c.find("SplitTo"), "type") or "Point"},
+    "velocity.spatialmatch": lambda c: {
+        "targetField": _attr(c.find("Target"), "SpatialObj") or "SpatialObj",
+        "universeField": _attr(c.find("Universe"), "SpatialObj") or "SpatialObj",
+        "method": _attr(c.find("Method"), "method") or "Intersects"},
+    "velocity.findnearest": lambda c: {
+        "targetField": _attr(c.find("Target"), "SpatialObj") or "SpatialObj",
+        "universeField": _attr(c.find("Universe"), "SpatialObj") or "SpatialObj",
+        "howMany": int(_attr(c.find("HowMany"), "value") or 1),
+        "maxDistance": float(_attr(c.find("MaxDistance"), "value") or 0),
+        "units": _txt(c.find("MaxDistanceUnits")) or "Miles", "ignore0": _flag(c, "Ignore0")},
+    "velocity.generalize": lambda c: {
+        "field": _txt(c.find("SpatialObjectField")), "includeSource": _flag(c, "IncludeSourceInOutput"),
+        "threshold": float(_txt(c.find("Threshold")) or 1), "units": _txt(c.find("Units")) or "Miles"},
+    "velocity.smooth": lambda c: {
+        "field": _txt(c.find("SpatialObjectField")), "includeSource": _flag(c, "IncludeSourceInOutput"),
+        "passes": int(_txt(c.find("Passes")) or 2), "maxRadius": float(_txt(c.find("MaximumRadius")) or 1),
+        "units": _txt(c.find("Units")) or "Miles"},
+    # A macro opened on its own: the Macro Input plays its template rows (Designer does the same).
+    "velocity.macroinput": lambda c: {
+        "csv": _cfg_textinput(c.find("TextInput/Configuration")) if c.find("TextInput/Configuration") is not None else "",
+        "name": _txt(c.find("Name")) or "Macro Input"},
+    "velocity.macrooutput": lambda c: {"name": _txt(c.find("Name")) or "Output"},
+    "velocity.bloboutput": lambda c: {
+        "fileName": _txt(c.find("FileName")), "modify": _txt(c.find("ModifyMethod")) or "FileName",
+        "nameField": _txt(c.find("ModifyFilename_Field")), "blobField": _txt(c.find("BlobField")) or "Blob"},
+    "velocity.blobinput": lambda c: {
+        "source": "", "sourcePath": _txt(c.find("FileName")),
+        "file": re.split(r"[\\/]", _txt(c.find("FileName")))[-1],
+        "field": _txt(c.find("ModifyFilename_Field")), "modify": _txt(c.find("ModifyMethod")) or "Path"},
+    "velocity.spatialprocess": lambda c: {
+        "field1": _attr(c.find("SpatialObjFields"), "field1") or "", "field2": _attr(c.find("SpatialObjFields"), "field2") or "",
+        "action": _attr(c.find("Action"), "action") or "Combine",
+        "noEmpty": (_attr(c.find("Action"), "noEmpty") or "").lower() == "true"},
+    "velocity.makegrid": lambda c: {
+        "field": _txt(c.find("SpatialObjIn")), "size": float(_attr(c.find("GridSize"), "value") or 1),
+        "units": _txt(c.find("Units")) or "Miles", "perObject": _flag(c, "GridPerObject"),
+        "clip": _flag(c, "ClipToPoly")},
 }
 
 

@@ -93,12 +93,12 @@ else:
 
 # ---- API Output: quoted CSV lines in the Messages panel --------------------------------
 w_a = Wf()
-w_a.node("velocity.textinput", {"csv": 'a,b\n1,say "hi"\n'}, nid="ti")
+w_a.node("velocity.textinput", {"csv": 'a,b\n1,say "hi"\n2,\n'}, nid="ti")
 w_a.node("velocity.apioutput", {}, nid="api")
 w_a.edge("ti", "api")
 S.check("API Output", "field names, then rows, quote-qualified",
         [m["text"] for m in run_graph(w_a.json()).get("api", {}).get("messages", [])],
-        ['"a","b"', '"1","say ""hi"""'])
+        ['"a","b"', '"1","say ""hi"""', '"2","[Null]"'])  # exactly what Designer printed
 
 # ---- Control Container: gating + Log ---------------------------------------------------
 w_cc = Wf()
@@ -128,6 +128,8 @@ S.check("Control Container", "the Log: activated, the tools' messages, completed
         [(20, "Info", "Control Container Activated."), (20, "Info", "Control Container Completed.")])
 ev = run_graph(w_cc.json())
 S.check("Control Container", "in a run, the Log carries the messages of the tools inside",
-        ev.get("20", {}).get("rows"), 3)
+        ev.get("20", {}).get("rows"), 4)  # Designer: Activated, '1 record was output', the message, Completed
+S.check("Control Container", "Text Input reports its records as Designer does",
+        ev.get("21", {}).get("messages"), [{"level": "info", "text": "1 record was output"}])
 
 sys.exit(1 if S.summary() else 0)

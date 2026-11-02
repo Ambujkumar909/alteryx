@@ -143,7 +143,7 @@ def python_tool(script: str) -> dict:
            f"<GuidDir>{uuid.uuid4()}</GuidDir><productionModeScript><![CDATA[{script}]]></productionModeScript>"
            f"<Notebook><![CDATA[{json.dumps(nb)}]]></Notebook><JupyterProduction>True</JupyterProduction>")
     return {"plugin": "JupyterCode", "dll": "AlteryxJupyterPluginEngine.dll", "entry": "AlteryxJupyter",
-            "config": cfg, "out": "Output1"}
+            "config": cfg, "out": "Output1", "conn": "#1"}  # the tool reads its input by connection name
 
 
 DOWNLOAD = tool("AlteryxConnectorGui.Download.Download", "AlteryxDownload",
@@ -366,6 +366,10 @@ MESSAGES = {
 }
 
 # Cases fed by Poly-Build, whose output group order is compared loosely (known difference).
+# Checked through the API instead (a local compile cannot run the workflow these need):
+# the Control Container Log is built during a run - test_code_tools.py asserts Designer's rows.
+RUN_ONLY = {"cc_log"}
+
 GROUP_ORDER_FREE = {"sp_polybuild", "sp_polybuild_line", "sp_polybuild_hull", "sp_polybuild_groups",
                     "sp_polybuild_groups6", "sp_info_poly", "sp_polysplit_point", "sp_polysplit_regions",
                     "sp_buffer_poly", "sp_smooth", "sp_makegrid_each"}
@@ -574,7 +578,7 @@ def check() -> int:
         print("  (download_example skipped on this machine: TLS inspection; test_code_tools covers it)")
     fails, ran, missing = [], 0, []
     for name, _d, t, _r in CASES:
-        if name in skip:
+        if name in skip or name in RUN_ONLY:
             continue
         if not _has_output(t):
             continue  # judged from Designer's Results messages, not a CSV

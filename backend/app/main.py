@@ -2402,16 +2402,16 @@ def run_graph(req: RunGraphRequest, request: Request):
                     rows_out = max(counts.values()) if counts else 0
                     total_rows += rows_out
                     nodes_run += 1
-                    msgs = []
+                    msgs = _standard_messages(c, wf2, nid, tool, counts, overrides)
                     if tool in DEV_MSG or tool in ("velocity.bloboutput", "velocity.apioutput"):
                         try:
-                            msgs = (_blob_output(c, wf2, nid, overrides, user) if tool == "velocity.bloboutput"
-                                    else _api_output(c, wf2, nid, overrides) if tool == "velocity.apioutput"
-                                    else _dev_messages(c, wf2, nid, overrides, _nerr[0]))
+                            msgs += (_blob_output(c, wf2, nid, overrides, user) if tool == "velocity.bloboutput"
+                                     else _api_output(c, wf2, nid, overrides) if tool == "velocity.apioutput"
+                                     else _dev_messages(c, wf2, nid, overrides, _nerr[0]))
                         except Exception as e:  # noqa: BLE001
-                            msgs = [{"level": "error", "text": str(e)[:500]}]
+                            msgs += [{"level": "error", "text": str(e)[:500]}]
                     elif tool in ("velocity.python", "velocity.r", "velocity.runcommand"):
-                        msgs = CODE_MSGS.get((id(c), nid), [])
+                        msgs += CODE_MSGS.get((id(c), nid), [])
                     _nerr[0] += sum(m["level"] == "error" for m in msgs)
                     node_msgs[nid] = msgs
                     yield json.dumps({"nodeId": nid, "status": "done",
@@ -2446,6 +2446,23 @@ def _dev_messages(c, wf: dict, nid: str, overrides: dict, prior_errors: int) -> 
         engine_mod.CONSTANTS.reset(token)
 
 
+def _standard_messages(c, wf: dict, nid: str, tool: str, counts: dict, overrides: dict) -> list:
+    """The summary line Designer prints for a tool (seen in a Control Container log):
+    Text Input "1 record was output", Filter "1 records were True and 0 were False"."""
+    if tool == "velocity.textinput":
+        n = counts.get("output", 0)
+        return [{"level": "info", "text": f"{n} record was output" if n == 1 else f"{n} records were output"}]
+    if tool == "velocity.filter":
+        def count(a):
+            if a in counts:
+                return counts[a]
+            sql = overrides.get((nid, a)) or compile_workflow(
+                wf, nid, a, lambda s: view_name(s.replace("upload:", "")), probe=_make_probe(c), overrides=overrides)
+            return c.execute(f"SELECT count(*) FROM ({sql}) _f").fetchone()[0]
+        return [{"level": "info", "text": f"{count('true')} records were True and {count('false')} were False"}]
+    return []
+
+
 MSG_TYPE = {"info": "Info", "warn": "Warning", "conv": "FieldConversionError", "error": "Error"}
 
 
@@ -2474,7 +2491,7 @@ def _api_output(c, wf: dict, nid: str, overrides: dict) -> list:
     def cell(v):
         if isinstance(v, (bytes, bytearray, memoryview)):
             v = f"{len(bytes(v))} Bytes"
-        return '"' + ("" if v is None else str(v)).replace('"', '""') + '"'
+        return '"' + ("[Null]" if v is None else str(v)).replace('"', '""') + '"'  # as Designer prints it
     lines = [",".join(cell(h) for h in head)] + [",".join(cell(v) for v in r) for r in rel.fetchall()]
     return [{"level": "info", "text": ln[:255]} for ln in lines]
 

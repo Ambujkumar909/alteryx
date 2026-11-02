@@ -1137,7 +1137,47 @@ export const TOOLS: ToolMeta[] = [
   t({ toolId: 'velocity.doctor', name: 'Workflow Doctor', category: 'ai', icon: 'Stethoscope', blurb: 'Anti-pattern flags + predicted speedups.', inputs: [IN('input', 'In', 'optional')], outputs: [OUT()], capabilities: [], favorite: true, config: [] }),
 
   /* ------------------------------ Developer -------------------------- */
-  t({ toolId: 'velocity.python', name: 'Python Tool', category: 'developer', icon: 'Terminal', blurb: 'Sandboxed Python, Arrow in/out.', inputs: [IN('input', 'In', 'multiple')], outputs: [OUT()], capabilities: [], config: [f('code', 'Python', 'code', { default: '# df is a Polars DataFrame\nreturn df.filter(df["Sales"] > 1000)' })] }),
+  t({
+    toolId: 'velocity.python', name: 'Python', category: 'developer', icon: 'Terminal',
+    blurb: 'Run a Python script on the server: Alteryx.read("#1") gives a pandas DataFrame, Alteryx.write(df, 1..5) sends it out. Admins only; must be enabled on the server.',
+    inputs: [IN('input', 'In', 'multiple')], outputs: [1, 2, 3, 4, 5].map((k) => OUT(`output${k}`, String(k))), capabilities: [],
+    config: [f('script', 'Script', 'code', { default: 'from ayx import Alteryx\ndf = Alteryx.read("#1")\nAlteryx.write(df, 1)\n' })],
+  }),
+  t({
+    toolId: 'velocity.r', name: 'R', category: 'developer', icon: 'Sigma',
+    blurb: 'Run an R script on the server: read.Alteryx("#1"), write.Alteryx(df, 1..5). Admins only; needs R installed and enabled on the server.',
+    inputs: [IN('input', 'In', 'multiple')], outputs: [1, 2, 3, 4, 5].map((k) => OUT(`output${k}`, String(k))), capabilities: [],
+    config: [f('script', 'Script', 'code', { default: 'df <- read.Alteryx("#1", mode = "data.frame")\nwrite.Alteryx(df, 1)\n' })],
+  }),
+  t({
+    toolId: 'velocity.runcommand', name: 'Run Command', category: 'developer', icon: 'SquareTerminal',
+    blurb: 'Write the input to a file, run an allowlisted program, read its result file back. Admins only; programs must be on the server allowlist.',
+    inputs: [IN('input', 'In', 'optional')], outputs: [OUT()], capabilities: [],
+    config: [
+      f('writeSource', 'Write source to file (CSV)', 'text', { placeholder: 'in.csv' }),
+      f('command', 'Command', 'text', { placeholder: 'gzip' }),
+      f('arguments', 'Arguments', 'text'),
+      f('readResults', 'Read results from file (CSV)', 'text', { placeholder: 'out.csv' }),
+    ],
+  }),
+  t({
+    toolId: 'velocity.download', name: 'Download', category: 'developer', icon: 'CloudDownload',
+    blurb: 'Fetch each record\'s URL (GET / POST / PUT / DELETE / HEAD): DownloadData and DownloadHeaders. Only hosts on the server allowlist; never internal addresses.',
+    inputs: [IN()], outputs: [OUT()], capabilities: [],
+    config: [
+      f('urlField', 'URL field', 'column'),
+      f('outputMode', 'Return data as', 'select', { default: 'String', options: [{ value: 'String', label: 'Text' }, { value: 'Blob', label: 'Blob' }] }),
+      f('method', 'HTTP action', 'select', { default: 'GET', options: ['GET', 'POST', 'PUT', 'DELETE', 'HEAD'].map((v) => ({ value: v, label: v })) }),
+      f('bodyMode', 'Query string / body', 'select', { default: 'compose', options: [{ value: 'compose', label: 'Compose from fields' }, { value: 'field', label: 'Take from a field' }, { value: 'text', label: 'Use this text' }] }),
+      f('composeFields', 'Fields to send', 'columns', { visibleWhen: (c) => (c.bodyMode ?? 'compose') === 'compose' }),
+      f('bodyField', 'Body field', 'column', { visibleWhen: (c) => c.bodyMode === 'field' }),
+      f('bodyText', 'Body', 'textarea', { visibleWhen: (c) => c.bodyMode === 'text' }),
+      f('headerFields', 'Send these fields as headers', 'columns'),
+      f('encodeUrls', 'Encode URL text', 'bool', { default: true }),
+    ],
+  }),
+  t({ toolId: 'velocity.apioutput', name: 'API Output', category: 'developer', icon: 'Braces', blurb: 'Show the stream in the Messages panel as quoted, comma-delimited text (field names first).', inputs: [IN()], outputs: [], capabilities: [], runnable: true, config: [] }),
+  t({ toolId: 'velocity.controlcontainer', name: 'Control Container', category: 'developer', icon: 'BoxSelect', blurb: 'Run the tools inside only when the Control input gets records (or is not connected); Log lists their messages.', inputs: [IN('control', 'C', 'optional')], outputs: [OUT('log', 'Log')], capabilities: [], config: [f('label', 'Caption', 'text', { default: 'Control Container' })] }),
   t({ toolId: 'velocity.sql', name: 'SQL Tool', category: 'developer', icon: 'Database', blurb: 'Raw SQL on any connected backend.', inputs: [IN('input', 'In', 'multiple')], outputs: [OUT()], capabilities: ['SQL_PUSHDOWN'], config: [f('sql', 'SQL', 'code', { default: 'SELECT * FROM input1 WHERE Sales > 1000' })] }),
 ];
 

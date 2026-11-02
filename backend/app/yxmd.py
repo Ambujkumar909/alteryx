@@ -50,6 +50,12 @@ TOOL_MAP: dict[str, str] = {
     "MacroInput": "velocity.macroinput",
     "MacroOutput": "velocity.macrooutput",
     "BlobOutput": "velocity.bloboutput",
+    "JupyterCode": "velocity.python",
+    "R": "velocity.r",
+    "RunCommand": "velocity.runcommand",
+    "Download": "velocity.download",
+    "APIOutput": "velocity.apioutput",
+    "ControlContainer": "velocity.controlcontainer",
     "AlteryxSelect": "velocity.select",
     "Filter": "velocity.filter",
     "Formula": "velocity.formula",
@@ -101,6 +107,9 @@ OUT_ANCHOR = {
     "velocity.detour": {"Left": "left", "Right": "right"},
     "velocity.spatialmatch": {"Matched": "matched", "Unmatched": "unmatched"},
     "velocity.findnearest": {"Matched": "matched", "Unmatched": "unmatched"},
+    "velocity.python": {f"Output{k}": f"output{k}" for k in range(1, 6)},
+    "velocity.r": {**{f"Output{k}": f"output{k}" for k in range(1, 6)}, **{str(k): f"output{k}" for k in range(1, 6)}},
+    "velocity.controlcontainer": {"Log": "log"},
 }
 IN_ANCHOR = {
     "velocity.join": {"Left": "left", "Right": "right"},
@@ -114,6 +123,7 @@ IN_ANCHOR = {
     "velocity.expectequal": {"Expected": "expected", "Actual": "actual"},
     "velocity.spatialmatch": {"Targets": "target", "Universe": "universe"},
     "velocity.findnearest": {"Targets": "target", "Universe": "universe"},
+    "velocity.controlcontainer": {"Control": "control"},
 }
 
 # Fallback anchor for a tool that has NO plain "output"/"input" port. Alteryx
@@ -128,6 +138,9 @@ OUT_DEFAULT = {
     "velocity.detour": "left",
     "velocity.spatialmatch": "matched",
     "velocity.findnearest": "matched",
+    "velocity.python": "output1",
+    "velocity.r": "output1",
+    "velocity.controlcontainer": "log",
 }
 IN_DEFAULT = {
     "velocity.join": "left",
@@ -609,6 +622,30 @@ DEV_CFG = {
         "csv": _cfg_textinput(c.find("TextInput/Configuration")) if c.find("TextInput/Configuration") is not None else "",
         "name": _txt(c.find("Name")) or "Macro Input"},
     "velocity.macrooutput": lambda c: {"name": _txt(c.find("Name")) or "Output"},
+    "velocity.python": lambda c: {"script": "".join(c.find("productionModeScript").itertext())
+                                  if c.find("productionModeScript") is not None else ""},
+    "velocity.r": lambda c: {"script": "".join(c.find("RScript").itertext()) if c.find("RScript") is not None else ""},
+    "velocity.runcommand": lambda c: {
+        "command": _txt(c.find("ProgramName")), "arguments": _txt(c.find("Arguments")),
+        "workingDir": _txt(c.find("WorkingDir")),
+        "writeSource": _txt(c.find("OutputConfiguration/Configuration/File")),
+        "readResults": _txt(c.find("InputConfiguration/Configuration/File"))},
+    "velocity.download": lambda c: {
+        "urlField": _txt(c.find("URLField")) or "URL", "outputMode": _txt(c.find("OutputMode")) or "String",
+        "encodeUrls": _flag(c, "EncodeURLs"), "method": _txt(c.find("Payload/HTTPAction")) or "GET",
+        "headers": [{"name": nv.get("name") or _txt(nv.find("Name")), "value": nv.get("value") or _txt(nv.find("Value"))}
+                    for nv in c.findall("Headers/NameValues/*")],
+        "headerFields": [f.get("name") for f in c.findall("Headers/Fields/Field")
+                         if f.get("selected") == "True" and not (f.get("name") or "").startswith("*")],
+        "bodyMode": {"compose": "compose", "field": "field", "fromfield": "field", "text": "text",
+                     "fixed": "text"}.get(_txt(c.find("Payload/QueryStringBodyMode")).lower(), "compose"),
+        "compose": [{"name": nv.get("name") or _txt(nv.find("Name")), "value": nv.get("value") or _txt(nv.find("Value"))}
+                    for nv in c.findall("Payload/ComposeNameValues/*")],
+        "composeFields": [f.get("name") for f in c.findall("Payload/ComposeFields/Field")
+                          if f.get("selected") == "True" and not (f.get("name") or "").startswith("*")],
+        "bodyField": _txt(c.find("Payload/QueryStringBodyField")), "bodyText": _txt(c.find("Payload/QueryStringBody"))},
+    "velocity.apioutput": lambda c: {},
+    "velocity.controlcontainer": lambda c: {"label": _txt(c.find("Caption"))},
     "velocity.bloboutput": lambda c: {
         "fileName": _txt(c.find("FileName")), "modify": _txt(c.find("ModifyMethod")) or "FileName",
         "nameField": _txt(c.find("ModifyFilename_Field")), "blobField": _txt(c.find("BlobField")) or "Blob"},
@@ -1277,7 +1314,7 @@ def convert(xml_bytes: bytes | str, macros: "dict[str, bytes] | None" = None) ->
     disabled_kids: set[str] = set()
     for cont in root.iter("Node"):
         gs = cont.find("GuiSettings")
-        if not (gs is not None and (gs.get("Plugin") or "").endswith("ToolContainer")):
+        if not (gs is not None and (gs.get("Plugin") or "").endswith(("ToolContainer", "ControlContainer"))):
             continue
         cc = cont.find("./Properties/Configuration")
         if cc is None or not _bool(cc.find("Disabled")):
@@ -1293,6 +1330,17 @@ def convert(xml_bytes: bytes | str, macros: "dict[str, bytes] | None" = None) ->
         for nd in nodes:
             if nd["id"] in disabled_kids:
                 nd.setdefault("config", {})["disabled"] = True
+    cc_of: dict[str, str] = {}
+    for cont in root.iter("Node"):
+        gs = cont.find("GuiSettings")
+        if gs is None or not (gs.get("Plugin") or "").endswith("ControlContainer"):
+            continue
+        for kid in cont.findall("./ChildNodes/Node"):  # nearest container wins (inner ones set later)
+            if kid.get("ToolID"):
+                cc_of[kid.get("ToolID")] = cont.get("ToolID")
+    for nd in nodes:
+        if nd["id"] in cc_of:
+            nd.setdefault("config", {})["controlContainer"] = cc_of[nd["id"]]
 
     # Inline every macro whose .yxmc the caller supplied. Done after the graph is
     # complete so the splice can see the macro node's real neighbours.

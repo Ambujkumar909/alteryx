@@ -808,6 +808,56 @@ class Compiler:
             lim = int(cfg.get("limit", 0) or 0)
             return f"SELECT * FROM ({sql}) LIMIT {lim}" if lim > 0 else sql
 
+        if tool in ("velocity.python", "velocity.r", "velocity.runcommand"):
+            # Run before compiling by main.register_code_tools (policy-gated); read its result here.
+            k = int(re.sub(r"\D", "", anchor) or 1)
+            view = f"{safe_ident('codeout_', node_id)}_{k}"
+            if self.probe is not None:
+                try:
+                    self.probe(f"SELECT * FROM {view}")
+                except Exception as e:  # noqa: BLE001
+                    raise CompileError(f"{tool.split('.')[-1]} output {k} has no data: the tool did not run "
+                                       f"or did not write that output.") from e
+            return f"SELECT * FROM {view}"
+
+        if tool == "velocity.download":
+            inp = self.one_input(node_id)
+            url = q(cfg.get("urlField") or "URL")
+            consts = {str(h.get("name")): str(h.get("value") or "") for h in cfg.get("headers") or [] if h.get("name")}
+            hdr_parts = [f"{_str_lit(k)}, {_str_lit(v)}" for k, v in consts.items()]
+            hdr_parts += [f"{_str_lit(f)}, CAST({q(f)} AS VARCHAR)" for f in cfg.get("headerFields") or []]
+            headers = f"CAST(json_object({', '.join(hdr_parts)}) AS VARCHAR)" if hdr_parts else "NULL"
+            comp = [f"{_str_lit(n.get('name'))}, {_str_lit(n.get('value') or '')}" for n in cfg.get("compose") or []
+                    if n.get("name")]
+            comp += [f"{_str_lit(f)}, CAST({q(f)} AS VARCHAR)" for f in cfg.get("composeFields") or []]
+            mode = (cfg.get("bodyMode") or "compose").lower()
+            if mode == "field" and cfg.get("bodyField"):
+                body = f"CAST({q(cfg['bodyField'])} AS VARCHAR)"
+            elif mode == "text":
+                body = _str_lit(cfg.get("bodyText") or "")
+            else:
+                body = "NULL"
+            compose = f"CAST(json_object({', '.join(comp)}) AS VARCHAR)" if comp and mode == "compose" else "NULL"
+            blob = str(cfg.get("outputMode") or "String").lower() == "blob"
+            call = (f"ayx_download(CAST({url} AS VARCHAR), {_str_lit((cfg.get('method') or 'GET').upper())}, "
+                    f"{body}, {headers}, {'TRUE' if blob else 'FALSE'}, "
+                    f"{'FALSE' if cfg.get('encodeUrls') is False else 'TRUE'}, {compose})")
+            data = "_dl.blob" if blob else "_dl.data"
+            return (f"SELECT * EXCLUDE (_dl), {data} AS \"DownloadData\", COALESCE(_dl.headers, _dl.error) "
+                    f"AS \"DownloadHeaders\" FROM (SELECT *, {call} AS _dl FROM ({inp}) _i) _d")
+
+        if tool == "velocity.apioutput":
+            return f"SELECT * FROM ({self.one_input(node_id)})"
+
+        if tool == "velocity.controlcontainer":
+            # The Log anchor: the run (main.run_graph) replaces this with the real log of the
+            # contained tools; compiled on its own it shows the container's own two lines.
+            if anchor != "log" and anchor != "output":
+                raise CompileError("A Control Container only has a Log output")
+            tid = int(node_id) if str(node_id).isdigit() else 0
+            return (f"SELECT * FROM (VALUES ({tid}, 'Info', 'Control Container Activated.'), "
+                    f"({tid}, 'Info', 'Control Container Completed.')) t(\"ToolID\", \"MessageType\", \"Message\")")
+
         if tool == "velocity.bloboutput":
             # Records pass through; the run writes each Blob to a file bundle (main._blob_output).
             return f"SELECT * FROM ({self.one_input(node_id)})"

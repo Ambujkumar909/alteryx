@@ -57,6 +57,8 @@ VEL = {
     "make-grid-tool": "makegrid", "spatial-process-tool": "spatialprocess", "blob-input-tool": "blobinput",
     "blob-output-tool": "bloboutput", "macro-input-tool": "macroinput", "macro-output-tool": "macrooutput",
     "browse-in-db-tool": "indb.browse", "transpose-in-db-tool": "indb.transpose",
+    "python-tool": "python", "r-tool": "r", "run-command-tool": "runcommand", "download-tool": "download",
+    "api-output-tool": "apioutput", "control-container-tool": "controlcontainer",
     "text-box-tool": "textboxui", "drop-down-tool": "dropdown", "action-tool": "action",
     "control-parameter-tool": "controlparam",
     "field-summary-tool": "fieldsummary", "frequency-table-tool": "frequency", "histogram-tool": "histogram",

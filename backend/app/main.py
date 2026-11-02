@@ -134,8 +134,13 @@ app.add_middleware(
 
 
 def _user(request) -> dict:
+    CURRENT_USER.set(request.state.user)  # the code tools check who is running them
     return request.state.user
 
+
+
+import contextvars as _cv
+CURRENT_USER: "_cv.ContextVar[dict | None]" = _cv.ContextVar("velocity_user", default=None)
 
 
 def _duck_memory() -> str:
@@ -663,7 +668,74 @@ def _pred_sig(c: duckdb.DuckDBPyConnection, workflow: dict, inp_sql: str) -> str
     return inp_sql + "||" + ",".join(stamps)
 
 
+CODE_MSGS: dict = {}  # (connection id, node id) -> messages of a Python / R / Run Command run
+
+
+def register_code_tools(c: duckdb.DuckDBPyConnection, workflow: dict, target: str, user: "dict | None") -> None:
+    """Run the Python / R / Run Command tools upstream of `target` (inclusive), upstream
+    ones first, and register each output as view codeout_<id>_<n>. Policy-gated: see
+    codetools.py. A tool already run on this connection is not run again."""
+    import pyarrow as pa
+    from . import codetools
+    nodes = {n["id"]: n for n in workflow.get("nodes", [])}
+    edges = workflow.get("edges", [])
+    if not any(n.get("toolId") in codetools.CODE_TOOLS for n in nodes.values()):
+        return
+    order: list[str] = []
+    seen: set[str] = set()
+
+    def visit(nid: str) -> None:  # post-order: a code tool after every code tool feeding it
+        if nid in seen or nid not in nodes:
+            return
+        seen.add(nid)
+        for e in edges:
+            if e["target"] == nid:
+                visit(e["source"])
+        if nodes[nid].get("toolId") in codetools.CODE_TOOLS:
+            order.append(nid)
+    visit(target)
+    for nid in order:
+        try:  # already run on THIS connection (ids of closed connections get reused, so ask it)
+            c.execute(f"SELECT 1 FROM {safe_ident('codeout_', nid)}_1 LIMIT 0")
+            continue
+        except Exception:  # noqa: BLE001
+            pass
+        node = nodes[nid]
+        tool, cfg = node["toolId"], node.get("config") or {}
+        if cfg.get("disabled"):
+            continue
+        try:
+            codetools.check_allowed(tool, user)
+        except codetools.ToolBlocked as e:
+            raise CompileError(str(e)) from None
+        ins = [e for e in edges if e["target"] == nid]
+        tables = {}
+        for k, e in enumerate(ins, 1):
+            sql = compile_workflow(workflow, e["source"], e["sourceAnchor"],
+                                   lambda s: view_name(s.replace("upload:", "")), probe=_make_probe(c))
+            tables[e.get("name") or f"#{k}"] = c.execute(f"SELECT * FROM ({sql}) _ct").arrow()
+        if tool == "velocity.python":
+            outs, msgs = codetools.run_python(cfg.get("script") or "", tables)
+        elif tool == "velocity.r":
+            outs, msgs = codetools.run_r(cfg.get("script") or "", tables)
+        else:
+            outs, msgs = codetools.run_command(cfg, next(iter(tables.values()), None))
+        if len(CODE_MSGS) > 2000:  # ponytail: bounded; only the latest run's messages matter
+            CODE_MSGS.clear()
+        CODE_MSGS[(id(c), nid)] = msgs
+        if any(m["level"] == "error" for m in msgs) and not outs:
+            raise CompileError(next(m["text"] for m in msgs if m["level"] == "error"))
+        for n in range(1, 6):
+            tbl = outs[n] if n in outs else pa.table({"(no data)": pa.array([], pa.string())})
+            c.register(f"{safe_ident('codeout_', nid)}_{n}", tbl)
+
+
 def register_predictive(c: duckdb.DuckDBPyConnection, workflow: dict, target: str) -> None:
+    register_code_tools(c, workflow, target, CURRENT_USER.get())
+    _register_predictive(c, workflow, target)
+
+
+def _register_predictive(c: duckdb.DuckDBPyConnection, workflow: dict, target: str) -> None:
     """Materialize predictive/time-series nodes reachable upstream of `target` (like
     register_indb): train (or load cached) models, then register temp views
     pdout_<sid>_model / _report (model tools) and pdout_<sid>_output (Score /
@@ -2121,9 +2193,19 @@ def run_graph(req: RunGraphRequest, request: Request):
             nodes = {n["id"]: n for n in wf2.get("nodes", [])}
             edges = wf2.get("edges", [])
 
+            # Control Containers: each tool knows its container; the container's Log runs
+            # after its tools, so order it after them (an ordering-only edge).
+            cc_kids = {}
+            for n_ in nodes.values():
+                cc_ = (n_.get("config") or {}).get("controlContainer")
+                if cc_ in nodes:
+                    cc_kids.setdefault(cc_, []).append(n_["id"])
+            order_edges = edges + [{"source": k, "target": cc_, "sourceAnchor": "", "targetAnchor": ""}
+                                   for cc_, ks in cc_kids.items() for k in ks]
+
             # Kahn topological order over the EXPANDED graph
             indeg = {i: 0 for i in nodes}
-            for e in edges:
+            for e in order_edges:
                 if e["source"] in nodes and e["target"] in nodes:
                     indeg[e["target"]] += 1
             order = [i for i in nodes if indeg[i] == 0]
@@ -2132,7 +2214,7 @@ def run_graph(req: RunGraphRequest, request: Request):
             while qi < len(order):
                 cur = order[qi]
                 qi += 1
-                for e in edges:
+                for e in order_edges:
                     if e["source"] != cur or e["target"] not in nodes:
                         continue
                     indeg[e["target"]] -= 1
@@ -2165,6 +2247,22 @@ def run_graph(req: RunGraphRequest, request: Request):
             # sum of the nodes, not a recompile of every prefix chain.
             overrides: dict[tuple[str, str], str] = {}
             dead: set[str] = set()          # nodes downstream of an error
+            off_cc: set[str] = set()        # nodes fed by an inactive Control Container
+            node_msgs: dict[str, list] = {}  # every node's messages, for Control Container logs
+            _cc_memo: dict[str, bool] = {}
+
+            def cc_active(cc_id: str) -> bool:
+                """Active when the Control input is unconnected or got at least one record."""
+                if cc_id not in _cc_memo:
+                    ins_ = [e for e in edges if e["target"] == cc_id]
+                    live = not ins_
+                    for e in ins_:
+                        sql_ = overrides.get((e["source"], e["sourceAnchor"])) or compile_workflow(
+                            wf2, e["source"], e["sourceAnchor"], lambda s: view_name(s.replace("upload:", "")),
+                            probe=_make_probe(c), overrides=overrides)
+                        live = live or c.execute(f"SELECT count(*) FROM ({sql_}) _cc").fetchone()[0] > 0
+                    _cc_memo[cc_id] = live
+                return _cc_memo[cc_id]
             detour = engine_mod.Compiler(wf2, lambda s: s)  # which tools a Detour switches off
             _nerr = [0]
             t_all = time.perf_counter()
@@ -2230,6 +2328,28 @@ def run_graph(req: RunGraphRequest, request: Request):
                     yield json.dumps({"nodeId": nid, "status": "skipped",
                                       "reason": "upstream error"}) + "\n"
                     continue
+                cc_ = cfg.get("controlContainer")
+                if cc_ in nodes and not cc_active(cc_):
+                    off_cc.update(_descendants(edges, nid))
+                    yield json.dumps({"nodeId": nid, "status": "skipped", "reason": "its Control Container was "
+                                      "not activated (no records reached the Control input)"}) + "\n"
+                    continue
+                if nid in off_cc:
+                    yield json.dumps({"nodeId": nid, "status": "skipped",
+                                      "reason": "fed by a Control Container that was not activated"}) + "\n"
+                    continue
+                if tool == "velocity.controlcontainer":
+                    rows_log = _control_log(nid, cc_active(nid), cc_kids.get(nid, []), node_msgs, order)
+                    tbl = "_g_" + re.sub(r"\W", "_", f"{nid}_log")
+                    c.execute(f'CREATE OR REPLACE TEMP TABLE "{tbl}" ("ToolID" INTEGER, "MessageType" VARCHAR, '
+                              f'"Message" VARCHAR)')
+                    if rows_log:
+                        c.executemany(f'INSERT INTO "{tbl}" VALUES (?, ?, ?)', rows_log)
+                    overrides[(nid, "log")] = f'SELECT * FROM "{tbl}"'
+                    nodes_run += 1
+                    yield json.dumps({"nodeId": nid, "status": "done", "rows": len(rows_log),
+                                      "counts": {"log": len(rows_log)}, "ms": 0}) + "\n"
+                    continue
                 if detour.detoured(nid):
                     yield json.dumps({"nodeId": nid, "status": "skipped",
                                       "reason": "detoured (the Detour sends records the other way)"}) + "\n"
@@ -2245,6 +2365,7 @@ def run_graph(req: RunGraphRequest, request: Request):
                 for anchor in anchors_of(nid):
                     try:
                         register_indb(c, wf2, nid)
+                        register_code_tools(c, wf2, nid, user)
                         register_predictive(c, wf2, nid)
                         sql = compile_workflow(wf2, nid, anchor,
                                                lambda s: view_name(s.replace("upload:", "")),
@@ -2282,13 +2403,17 @@ def run_graph(req: RunGraphRequest, request: Request):
                     total_rows += rows_out
                     nodes_run += 1
                     msgs = []
-                    if tool in DEV_MSG or tool == "velocity.bloboutput":
+                    if tool in DEV_MSG or tool in ("velocity.bloboutput", "velocity.apioutput"):
                         try:
                             msgs = (_blob_output(c, wf2, nid, overrides, user) if tool == "velocity.bloboutput"
+                                    else _api_output(c, wf2, nid, overrides) if tool == "velocity.apioutput"
                                     else _dev_messages(c, wf2, nid, overrides, _nerr[0]))
                         except Exception as e:  # noqa: BLE001
                             msgs = [{"level": "error", "text": str(e)[:500]}]
-                        _nerr[0] += sum(m["level"] == "error" for m in msgs)
+                    elif tool in ("velocity.python", "velocity.r", "velocity.runcommand"):
+                        msgs = CODE_MSGS.get((id(c), nid), [])
+                    _nerr[0] += sum(m["level"] == "error" for m in msgs)
+                    node_msgs[nid] = msgs
                     yield json.dumps({"nodeId": nid, "status": "done",
                                       "rows": rows_out, "counts": counts, "ms": ms,
                                       **({"messages": msgs} if msgs else {})}) + "\n"
@@ -2319,6 +2444,39 @@ def _dev_messages(c, wf: dict, nid: str, overrides: dict, prior_errors: int) -> 
         return devtools.messages(c, comp, nid, prior_errors)
     finally:
         engine_mod.CONSTANTS.reset(token)
+
+
+MSG_TYPE = {"info": "Info", "warn": "Warning", "conv": "FieldConversionError", "error": "Error"}
+
+
+def _control_log(cc_id: str, active: bool, kids: list, node_msgs: dict, order: list) -> list:
+    """A Control Container's Log rows (ToolID, MessageType, Message): its activation, the
+    messages of the tools inside it in run order, then completion. Nothing when inactive."""
+    if not active:
+        return []
+
+    def tid(i):
+        return int(i) if str(i).isdigit() else 0
+    rows = [(tid(cc_id), "Info", "Control Container Activated.")]
+    for k in [i for i in order if i in kids]:
+        rows += [(tid(k), MSG_TYPE.get(m["level"], "Info"), m["text"]) for m in node_msgs.get(k, [])]
+    return rows + [(tid(cc_id), "Info", "Control Container Completed.")]
+
+
+def _api_output(c, wf: dict, nid: str, overrides: dict) -> list:
+    """API Output: the stream as comma-delimited, quote-qualified text, one message per row
+    (field names first), at most 255 characters each; a Blob shows as "N Bytes"."""
+    sql = overrides.get((nid, "output")) or compile_workflow(
+        wf, nid, "output", lambda s: view_name(s.replace("upload:", "")), probe=_make_probe(c), overrides=overrides)
+    rel = c.execute(f"SELECT * FROM ({sql}) _a LIMIT 10000")
+    head = [d[0] for d in rel.description]
+
+    def cell(v):
+        if isinstance(v, (bytes, bytearray, memoryview)):
+            v = f"{len(bytes(v))} Bytes"
+        return '"' + ("" if v is None else str(v)).replace('"', '""') + '"'
+    lines = [",".join(cell(h) for h in head)] + [",".join(cell(v) for v in r) for r in rel.fetchall()]
+    return [{"level": "info", "text": ln[:255]} for ln in lines]
 
 
 def _blob_name(cfg: dict, value, k: int) -> str:

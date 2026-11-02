@@ -125,6 +125,37 @@ def dtn(fmt: str) -> dict:
             "out": "DTN"}
 
 
+def select_drop(field: str) -> dict:
+    return tool("AlteryxBasePluginsGui.AlteryxSelect.AlteryxSelect", "AlteryxSelect",
+                '<OrderChanged value="False" /><CommaDecimal value="False" /><SelectFields>'
+                f'<SelectField field="{field}" selected="False" />'
+                '<SelectField field="*Unknown" selected="True" /></SelectFields>')
+
+
+def python_tool(script: str) -> dict:
+    """Designer's Python tool in Production mode: it runs productionModeScript."""
+    import uuid
+    nb = {"cells": [{"cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [],
+                     "source": script.splitlines(True)}],
+          "metadata": {"kernelspec": {"display_name": "designerbasetools_venv", "language": "python",
+                                      "name": "designerbasetools_venv"}}, "nbformat": 4, "nbformat_minor": 2}
+    cfg = ("<DefaultVenv>1</DefaultVenv><vEnvName>designerbasetools_venv</vEnvName>"
+           f"<GuidDir>{uuid.uuid4()}</GuidDir><productionModeScript><![CDATA[{script}]]></productionModeScript>"
+           f"<Notebook><![CDATA[{json.dumps(nb)}]]></Notebook><JupyterProduction>True</JupyterProduction>")
+    return {"plugin": "JupyterCode", "dll": "AlteryxJupyterPluginEngine.dll", "entry": "AlteryxJupyter",
+            "config": cfg, "out": "Output1"}
+
+
+DOWNLOAD = tool("AlteryxConnectorGui.Download.Download", "AlteryxDownload",
+                "<URLField>URL</URLField><OutputMode>String</OutputMode><CodePage>65001</CodePage>"
+                '<EncodeURLs value="True" /><Headers><NameValues /><Fields orderChanged="False">'
+                '<Field name="URL" selected="False" /><Field name="*Unknown" selected="False" /></Fields></Headers>'
+                "<Payload><HTTPAction>GET</HTTPAction><QueryStringBodyMode>Compose</QueryStringBodyMode>"
+                '<ComposeNameValues /><ComposeFields orderChanged="False"><Field name="URL" selected="False" />'
+                '<Field name="*Unknown" selected="False" /></ComposeFields></Payload><UserName /><Password />'
+                "<numConnections>1</numConnections><Timeout>600</Timeout>", dll="AlteryxConnectorEngine.dll")
+
+
 def message(when: str, kind: str, expr: str, flt: str = "") -> dict:
     return dev("Message", f"<When>{when}</When><Filter>{escape(flt)}</Filter><Type>{kind}</Type>"
                f"<Priority>Normal</Priority><Transient>False</Transient>"
@@ -304,6 +335,12 @@ CASES = [
      [BLOB_IN("", "f"), blob(False, "Blob", "MD5")], None),
     # Macro Input is an Interface tool: Designer will not load it in a plain workflow
     # (covered through the API in test_dev_io.py instead).
+    ("download_example", "URL\nhttps://example.com/\n", [DOWNLOAD, select_drop("DownloadHeaders")], None),
+    ("api_output", 'a,b\n1,say "hi"\n2,\n', tool("AlteryxBasePluginsGui.APIOutput.APIOutput", "AlteryxSrctOutput", "",
+                                                  out=None), None),
+    ("python_tool", "a,b\n1,x\n2,y\n", python_tool("from ayx import Alteryx\ndf = Alteryx.read('#1')\n"
+                                                  "df['c'] = df['a'] * 10\nAlteryx.write(df, 1)\n"), None),
+    ("cc_log", "flag\nY\n", {"control_container": True}, None),
     ("dtn_iso", None, dtn("yyyy-MM-dd"), None),
     ("dtn_long", None, dtn("day, dd Month, yyyy"), None),
     ("dtn_mon", None, dtn("dd-Mon.-yy"), None),
@@ -384,6 +421,21 @@ def make_truth() -> None:
         if data is not None:
             nodes.append(_text_input(src, data, 50, y))
             prev, prev_anchor = src, "Output"
+        if isinstance(t, dict) and t.get("control_container"):
+            flt, cc, kid, msg = base + 2, base + 5, base + 6, base + 7
+            nodes.append(_tool_node(flt, tool("AlteryxBasePluginsGui.Filter.Filter", "AlteryxFilter",
+                                              '<Expression>[flag] = "Y"</Expression><Mode>Custom</Mode>'), 200, y))
+            kids = (_text_input(kid, "x\n1\n", 420, y + 30)
+                    + _tool_node(msg, message("First", "Message", '"inside the container"'), 520, y + 30))
+            nodes.append(f'<Node ToolID="{cc}"><GuiSettings Plugin="AlteryxGuiToolkit.ControlContainer.ControlContainer">'
+                         f'<Position x="380" y="{y}" width="260" height="90" /></GuiSettings><Properties><Configuration>'
+                         '<Caption>CC</Caption><Disabled value="False" /><Folded value="False" /></Configuration>'
+                         f'</Properties><ChildNodes>{kids}</ChildNodes><EngineSettings EngineDll="{BASE}" '
+                         'EngineDllEntryPoint="AlteryxCtrlContainer" /></Node>')
+            conns += [(src, "Output", flt, "Input", None), (flt, "True", cc, "Control", None),
+                      (kid, "Output", msg, "Input", None)]
+            prev, prev_anchor = cc, "Log"
+            t = []
         for j, s in enumerate(_chain(t)):
             mid = base + 2 if j == 0 else base + 4 + j
             nodes.append(_tool_node(mid, s, 200 + 60 * j, y))
@@ -471,6 +523,31 @@ def _same(a, b) -> bool:
         return a == str(b)
 
 
+ALTERYX_PY = r"C:\Users\ambuj\AppData\Local\Alteryx\bin\Python\envs\DesignerBaseTools_vEnv\Scripts\python.exe"
+
+
+def _run_python_tools(con, wf, probe) -> None:
+    """The run step main.register_code_tools does, for this local check: run each Python
+    tool and register its outputs. Needs an interpreter with pandas + pyarrow; Alteryx's
+    own bundled environment has both, so it is used when VELOCITY_CODE_PYTHON is not set."""
+    import pyarrow as pa
+    from app import codetools
+    from app.engine import safe_ident
+    if not os.environ.get("VELOCITY_CODE_PYTHON") and os.path.exists(ALTERYX_PY):
+        os.environ["VELOCITY_CODE_PYTHON"] = ALTERYX_PY
+    for n in wf["nodes"]:
+        if n["toolId"] != "velocity.python":
+            continue
+        tables = {}
+        for k, e in enumerate([e for e in wf["edges"] if e["target"] == n["id"]], 1):
+            sql = compile_workflow(wf, e["source"], e["sourceAnchor"], lambda s: s, probe=probe)
+            tables[e.get("name") or f"#{k}"] = con.execute(sql).arrow()
+        outs, _msgs = codetools.run_python(n["config"].get("script") or "", tables)
+        for k in range(1, 6):
+            con.register(f"{safe_ident('codeout_', n['id'])}_{k}",
+                         outs[k] if k in outs else pa.table({"(no data)": pa.array([], pa.string())}))
+
+
 def check() -> int:
     if not os.path.exists(WF_PATH):
         print(f"no {WF_PATH}: run with --make-truth first")
@@ -482,14 +559,23 @@ def check() -> int:
     outs = {os.path.splitext(os.path.basename(str(n["config"].get("originalPath") or n["config"].get("path"))))[0]: n
             for n in wf["nodes"] if n["toolId"] == "velocity.output"}
     probe = _probe(con)
+    os.environ.setdefault("VELOCITY_DOWNLOAD_HOSTS", "example.com")  # the Download case fetches it too
     # Blob Input reads uploaded files in Velocity; here the 'upload' is this folder.
     engine.BLOB_FILES = lambda src: [(f, os.path.join(TRUTH, f).replace("\\", "/")) for f in os.listdir(TRUTH)
                                      if os.path.isfile(os.path.join(TRUTH, f))]
     for n in wf["nodes"]:
         if n["toolId"] == "velocity.blobinput":
             n["config"]["source"] = "truth"
+    _run_python_tools(con, wf, probe)
+    from app import codetools
+    tls = codetools.download("https://example.com/").get("error") or ""
+    skip = {"download_example"} if "CERTIFICATE" in tls else set()
+    if skip:  # corporate TLS inspection blocks Python's HTTPS here; the engine image trusts it
+        print("  (download_example skipped on this machine: TLS inspection; test_code_tools covers it)")
     fails, ran, missing = [], 0, []
     for name, _d, t, _r in CASES:
+        if name in skip:
+            continue
         if not _has_output(t):
             continue  # judged from Designer's Results messages, not a CSV
         path = out_path(name)

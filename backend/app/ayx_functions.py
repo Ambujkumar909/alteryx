@@ -1276,3 +1276,5 @@ def register(c) -> None:
             pass
     from . import spatial  # the Spatial tools' ayx_st_* functions
     spatial.register(c)
+    from . import codetools  # Download's ayx_download (allowlisted hosts only)
+    codetools.register(c)
